@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import errno
 import faulthandler
+import json
 import math
 import os
 import socket
@@ -574,6 +575,17 @@ def serve_command(args):
             sock.close()
 
 
+def _connect_host(host: str, tls_enabled: bool) -> str:
+    # host may be a comma-separated list of bind addresses; pick the first one
+    # for connecting. Wildcard addresses (0.0.0.0, ::) are valid bind targets
+    # but not connectable, and with TLS on plain HTTP listens on loopback only,
+    # so fall back to localhost in those cases.
+    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
+    if tls_enabled or first_bind in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return first_bind
+
+
 def launch_command(args, extra_args: list[str] | None = None):
     """Launch an external tool integrated with oMLX.
 
@@ -609,14 +621,7 @@ def launch_command(args, extra_args: list[str] | None = None):
     host = args.host or settings.server.host
     port = args.port or settings.server.port
 
-    # host may be a comma-separated list of bind addresses; pick the first one
-    # for connecting. Wildcard addresses (0.0.0.0, ::) are valid bind targets
-    # but not connectable — fall back to localhost in that case.
-    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
-    if settings.tls.enabled or first_bind in ("", "0.0.0.0", "::"):
-        connect_host = "127.0.0.1"
-    else:
-        connect_host = first_bind
+    connect_host = _connect_host(host, settings.tls.enabled)
     base_url = f"http://{bracket_host(connect_host)}:{port}"
 
     # Claude Desktop resolves tier aliases server-side, so it needs no
@@ -956,6 +961,33 @@ def lifecycle_command(args) -> int:
     return 1
 
 
+def mcp_reload_command(args) -> int:
+    """Reload the running server's MCP config without restarting it."""
+    import requests
+
+    from .integrations.base import bracket_host
+    from .settings import GlobalSettings
+
+    settings = GlobalSettings.load()
+    host = bracket_host(
+        _connect_host(args.host or settings.server.host, settings.tls.enabled)
+    )
+    port = args.port or settings.server.port
+    url = f"http://{host}:{port}/admin/api/mcp/reload"
+    api_key = args.api_key or settings.auth.api_key
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        resp = requests.post(url, headers=headers, timeout=30)
+    except requests.RequestException as e:
+        print(f"omlx mcp reload failed: {e}", file=sys.stderr)
+        return 1
+    if not resp.ok:
+        print(f"omlx mcp reload failed: {resp.status_code} {resp.text}", file=sys.stderr)
+        return 1
+    print(json.dumps(resp.json(), indent=2))
+    return 0
+
+
 def diagnose_menubar() -> int:
     """Diagnose why the oMLX menubar icon might be missing.
 
@@ -1267,6 +1299,43 @@ Examples:
                 action="store_true",
                 help="Return after sending the request without waiting for server health",
             )
+
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="Manage MCP servers on the running server",
+        description="Manage MCP server connections on the running oMLX server.",
+    )
+    mcp_subparsers = mcp_parser.add_subparsers(
+        dest="mcp_action",
+        required=True,
+        help="MCP command",
+    )
+    mcp_reload_parser = mcp_subparsers.add_parser(
+        "reload",
+        help="Reload the MCP config without restarting the server",
+        description=(
+            "Re-read the MCP config file the server started with and reconnect "
+            "every MCP server. Loaded models stay loaded."
+        ),
+    )
+    mcp_reload_parser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help="oMLX server host (default: from settings or 127.0.0.1)",
+    )
+    mcp_reload_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="oMLX server port (default: from settings or 8000)",
+    )
+    mcp_reload_parser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help="API key for oMLX server authentication",
+    )
 
     # Serve command (multi-model)
     serve_parser = subparsers.add_parser(
@@ -1765,6 +1834,8 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
+        elif args.command == "mcp":
+            sys.exit(mcp_reload_command(args))
         else:
             parser.print_help()
             sys.exit(1)
