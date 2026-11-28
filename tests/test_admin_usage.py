@@ -49,6 +49,27 @@ def test_usage_endpoint(client):
     )
 
 
+def test_session_context_reports_the_latest_request_against_its_limit(client):
+    client, metrics = client
+    metrics.set_context("profile-a", 90_000, 4_000)
+    metrics.set_context("profile-b", 6_000)
+
+    with patch(
+        "omlx.server.get_max_context_window", side_effect={"profile-b": 8_000}.get
+    ):
+        response = client.get("/admin/api/session/context")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "model_id": "profile-b",
+        "prompt_tokens": 6_000,
+        "completion_tokens": 0,
+        "total_tokens": 6_000,
+        "context_ceiling": 8_000,
+        "pct_of_ceiling": 75.0,
+    }
+
+
 def test_usage_requires_admin(client):
     client, _ = client
     client.app.dependency_overrides.clear()
