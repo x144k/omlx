@@ -10742,13 +10742,24 @@ def _collect_imatrix_from_model(
 # under the same embed key, so the constants below serve both; qwen4_exp
 # additionally routes its layer-2 N-gram PLE table to an mmap-backed store
 # and builds its own per-layer mask schedule (see the qwen4_exp helpers
-# below). A third architecture with a different tensor tree needs a
-# model-type dispatch for the prefix/embed constants, and its model_type
-# joins _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES so the calibration
-# decision starts routing it through the streamed path.
+# below). Jamba, which mlx-lm loads, keeps its text tensors under model.
+# instead, so _streamed_text_namespace dispatches on the model type. A new
+# layout's model_type joins _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES so
+# the calibration decision starts routing it through the streamed path.
 
-_STREAM_TEXT_LAYER_PREFIX = "language_model.model.layers."
-_STREAM_EMBED_KEY = "language_model.model.embed_tokens.weight"
+_STREAM_TEXT_NAMESPACE = "language_model.model."
+_STREAM_EMBED_KEY = f"{_STREAM_TEXT_NAMESPACE}embed_tokens.weight"
+
+
+def _streamed_text_namespace(config: dict) -> str:
+    if _stream_source_model_type(config) == "jamba":
+        return "model."
+    return _STREAM_TEXT_NAMESPACE
+
+
+def _streamed_layer_prefix(config: dict, layer_idx: int) -> str:
+    return f"{_streamed_text_namespace(config)}layers.{layer_idx}."
+
 
 # Qwen3.5 / 3.6 and their text-only Hugging Face names.
 _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
@@ -10760,7 +10771,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint", "jamba"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10797,6 +10808,14 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         from omlx.patches.hy_v4.language import DecoderLayer
 
         return ModelConfig.from_dict(config).text_config, DecoderLayer
+    if _stream_source_model_type(config) == "jamba":
+        from mlx_lm.models import jamba
+
+        def jamba_block(args, layer_idx):
+            layer_type = args.layers_block_type[layer_idx]
+            return jamba.JambaDecoderLayer(args, layer_type, layer_idx)
+
+        return jamba.ModelArgs.from_dict(config), jamba_block
     if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         from mlx_vlm.models.qwen4_exp.config import TextConfig
         from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
@@ -10843,7 +10862,9 @@ def _streamed_source_plan(
     return _DiscoveredPlan(plan, lazy_index)
 
 
-def _streamed_layer_items(dp: "_DiscoveredPlan", layer_idx: int, skip_key=None) -> list:
+def _streamed_layer_items(
+    dp: "_DiscoveredPlan", config: dict, layer_idx: int, skip_key=None
+) -> list:
     """Pop every tensor of one text layer, keyed relative to the bare block.
 
     ``skip_key`` (relative-key predicate) filters BEFORE the pop: a skipped
@@ -10852,7 +10873,7 @@ def _streamed_layer_items(dp: "_DiscoveredPlan", layer_idx: int, skip_key=None) 
     self-sources — popping them first and discarding after would read the
     whole table every round and spike process memory by the table's size.
     """
-    prefix = f"{_STREAM_TEXT_LAYER_PREFIX}{layer_idx}."
+    prefix = _streamed_layer_prefix(config, layer_idx)
     keys = sorted(k for k in dp if k.startswith(prefix))
     if not keys:
         raise KeyError(f"no checkpoint tensors for text layer {layer_idx}")
@@ -10932,7 +10953,7 @@ def _iter_streamed_layer_blocks(
         else None
     )
     for layer_idx in range(args.num_hidden_layers):
-        items = _streamed_layer_items(dp, layer_idx, skip_key=skip_key)
+        items = _streamed_layer_items(dp, config, layer_idx, skip_key=skip_key)
         if _is_muse_spark(config):
             items = muse_spark_layout.calibration_items(items, layer_idx, config)
         block = layer_cls(args, layer_idx)
@@ -10965,7 +10986,7 @@ def _iter_streamed_layer_blocks(
 def _streamed_embed_weight(source, config: dict):
     """Source the token embedding table (bf16 on disk)."""
     dp = _streamed_source_plan(source, config)
-    weight = dp.pop(_STREAM_EMBED_KEY)
+    weight = dp.pop(f"{_streamed_text_namespace(config)}embed_tokens.weight")
     mx.eval(weight)
     return weight
 
@@ -11821,7 +11842,7 @@ def _collect_imatrix_streaming(
         for layer_idx, block, _is_moe in _iter_streamed_layer_blocks(
             source, config, trust_remote_code=trust_remote_code
         ):
-            prefix = f"{_STREAM_TEXT_LAYER_PREFIX}{layer_idx}."
+            prefix = _streamed_layer_prefix(config, layer_idx)
             layer_installed = collector.install(block, name_prefix=prefix)
             if round_index == 0:
                 installed += layer_installed
@@ -12722,7 +12743,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
 
         _refine_slots(
             block,
-            f"{_STREAM_TEXT_LAYER_PREFIX}{layer_idx}.",
+            _streamed_layer_prefix(config, layer_idx),
             layer_idx,
             run_slots,
             writer,
