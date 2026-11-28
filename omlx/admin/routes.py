@@ -7498,6 +7498,29 @@ def get_usage_history(
         raise HTTPException(status_code=503, detail="Usage history unavailable") from exc
 
 
+@router.get("/api/session/context")
+async def get_session_context(is_admin: bool = Depends(require_admin)):
+    """Context size of the latest chat request against its model's limit.
+
+    Requests from every client and model share one value; the latest wins.
+    """
+    from ..server import get_max_context_window
+    from ..server_metrics import get_server_metrics
+
+    context = get_server_metrics().get_context()
+    model_id = context["model_id"] or None
+    total = context["prompt_tokens"] + context["completion_tokens"]
+    ceiling = (get_max_context_window(model_id) or 0) if model_id else 0
+    return {
+        "model_id": model_id,
+        "prompt_tokens": context["prompt_tokens"],
+        "completion_tokens": context["completion_tokens"],
+        "total_tokens": total,
+        "context_ceiling": ceiling,
+        "pct_of_ceiling": round(100.0 * total / ceiling, 2) if ceiling else 0.0,
+    }
+
+
 @router.get("/api/stats")
 async def get_server_stats(
     model: str = "",
