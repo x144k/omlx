@@ -65,6 +65,8 @@ def load_mcp_config(path: Optional[Union[str, Path]] = None) -> MCPConfig:
             data = yaml.safe_load(content)
         except ImportError:
             raise ImportError("PyYAML required for .yaml config files: pip install pyyaml")
+        except yaml.YAMLError as e:
+            raise ValueError(f"YAML parse error: {e}") from e
     else:
         data = json.loads(content)
 

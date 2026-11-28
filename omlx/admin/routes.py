@@ -7521,6 +7521,22 @@ async def get_session_context(is_admin: bool = Depends(require_admin)):
     }
 
 
+@router.post("/api/mcp/reload")
+async def reload_mcp_servers(is_admin: bool = Depends(require_admin)):
+    """Re-read the MCP config file the server started with and reconnect."""
+    from ..mcp import load_mcp_config
+    from ..server import _server_state
+
+    manager = _server_state.mcp_manager
+    if manager is None:
+        raise HTTPException(status_code=503, detail="MCP is not running")
+    try:
+        config = load_mcp_config(_server_state.mcp_config_path)
+    except (ValueError, OSError) as e:
+        raise HTTPException(status_code=400, detail=f"Invalid MCP config: {e}") from e
+    return {"status": "ok", **await manager.reload_config(config)}
+
+
 @router.get("/api/stats")
 async def get_server_stats(
     model: str = "",

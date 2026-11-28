@@ -298,3 +298,17 @@ class MCPClientManager:
             for client in self._clients.values():
                 await client.disconnect()
                 await client.connect()
+
+    async def reload_config(self, config: MCPConfig) -> dict[str, Any]:
+        """Replace the configured servers with ``config`` and reconnect them."""
+        await self.stop()
+        self.config = config
+        self._clients = {
+            name: MCPClient(server_config)
+            for name, server_config in config.servers.items()
+        }
+        await self.start()
+        return {
+            "servers": list(self._clients),
+            "connected": sum(1 for c in self._clients.values() if c.is_connected),
+        }

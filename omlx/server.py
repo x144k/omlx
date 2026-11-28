@@ -322,6 +322,8 @@ class ServerState:
     default_model: Optional[str] = None
     mcp_manager: Optional[object] = None
     mcp_executor: Optional[object] = None
+    # Config path changes apply after a restart; reload re-reads this file.
+    mcp_config_path: str | None = None
     sampling: SamplingDefaults = field(default_factory=SamplingDefaults)
     api_key: Optional[str] = None
     # Bind address snapshot for security checks. Unlike GlobalSettings.server.host,
@@ -10199,6 +10201,7 @@ async def delete_response(
 
 async def init_mcp(config_path: str):
     """Initialize MCP manager from config file."""
+    _server_state.mcp_config_path = config_path
     try:
         from omlx.mcp import MCPClientManager, ToolExecutor, load_mcp_config
 

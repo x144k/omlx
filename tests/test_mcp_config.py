@@ -346,6 +346,12 @@ class TestFileFormats:
         with pytest.raises(json.JSONDecodeError):
             load_mcp_config(cfg_path)
 
+    def test_invalid_yaml_raises_value_error(self, isolated_env):
+        cfg_path = isolated_env / "broken.yaml"
+        cfg_path.write_text("servers: [unclosed\n")
+        with pytest.raises(ValueError, match="YAML parse error"):
+            load_mcp_config(cfg_path)
+
     def test_loads_yaml_file_when_pyyaml_available(self, isolated_env):
         """Only run if PyYAML is installed; not a hard dependency of
         the project."""
