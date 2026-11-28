@@ -9468,6 +9468,7 @@ class TestStreamedCalibration:
             (True, "qwen4_exp", False, False, True),
             (None, "qwen3_5_moe", True, False, True),
             (None, "qwen3_5_text", True, False, True),
+            (None, "jamba", True, False, True),
         ],
     )
     def test_selection(self, explicit, kind, over_budget, block_fp8, expected):
@@ -9506,8 +9507,66 @@ class TestStreamedCalibration:
                 return super().pop(key)
 
         plan = Plan({skipped: object(), kept: mx.ones((2, 2))})
-        items = oq._streamed_layer_items(plan, 1, skip_key=oq._qwen4_exp_mmap_skip_key)
+        items = oq._streamed_layer_items(
+            plan, {"model_type": "qwen4_exp"}, 1, skip_key=oq._qwen4_exp_mmap_skip_key
+        )
         assert [key for key, _ in items] == ["self_attn.q_proj.weight"]
+
+    def test_jamba_collection_matches_resident(self, tmp_path, monkeypatch):
+        """mlx-lm loads Jamba, which keeps its text layers under model."""
+        from mlx.utils import tree_flatten
+        from mlx_lm.models import jamba
+
+        import omlx.oq as oq
+
+        config = {
+            "model_type": "jamba",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "attn_layer_offset": 1,
+            "attn_layer_period": 2,
+            "expert_layer_offset": 1,
+            "expert_layer_period": 2,
+            "mamba_d_conv": 4,
+            "mamba_d_state": 8,
+            "mamba_expand": 2,
+            "mamba_dt_rank": 8,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 4096,
+            "vocab_size": 64,
+            "tie_word_embeddings": False,
+        }
+        mx.random.seed(1)
+        model = jamba.Model(jamba.ModelArgs.from_dict(config))
+        model.eval()
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+        )
+        tokens = (mx.arange(24).reshape(2, 12) * 5 % 60 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        resident, _ = oq._collect_imatrix_from_model(
+            model,
+            object(),
+            config,
+            calib_dataset=oq._OQE_CALIB_DATASET,
+            num_samples=2,
+            seq_length=12,
+        )
+        streamed, _ = oq._collect_imatrix_streaming(
+            tmp_path, object(), config, num_samples=2, seq_length=12, calib_data=tokens
+        )
+        mamba, moe = "model.layers.0.mamba.", "model.layers.1.feed_forward."
+        assert {mamba + "in_proj", moe + "switch_mlp.down_proj"} <= set(resident)
+        assert resident.keys() == streamed.keys()
+        for key, entry in resident.items():
+            np.testing.assert_array_equal(streamed[key].counts, entry.counts)
+            np.testing.assert_array_equal(streamed[key].in_sum2, entry.in_sum2)
 
     @pytest.mark.parametrize("nvfp4", [False, True])
     def test_muse_spark_collection_matches_resident(self, tmp_path, monkeypatch, nvfp4):
