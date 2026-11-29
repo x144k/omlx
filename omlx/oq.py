@@ -10183,13 +10183,17 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
             getattr(text_model, "backbone", None), hidden, collector, name
         )
     language_model = getattr(model, "language_model", None)
-    # mlx-vlm's Qwen3.5 sets model_type on its language model only.
+    # mlx-vlm's Qwen3.5 sets model_type on its language model only, and
+    # Step3p7 only on its config.
     model_type = str(
-        getattr(model, "model_type", "") or getattr(language_model, "model_type", "")
+        getattr(model, "model_type", "")
+        or getattr(language_model, "model_type", "")
+        or getattr(getattr(model, "config", None), "model_type", "")
     )
     if model_type not in (
         "glm5_next",
         "flint",
+        "step3p7",
         *_HY_V4_MODEL_TYPES,
         *_QWEN3_5_STREAM_MODEL_TYPES,
     ):
@@ -10710,7 +10714,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint", "jamba"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint", "jamba", "step3p7"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10765,6 +10769,11 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         from mlx_vlm.models.glm5_next.language import Glm5NextDecoderLayer
 
         layer_cls = Glm5NextDecoderLayer
+    elif _stream_source_model_type(config) == "step3p7":
+        from mlx_vlm.models.step3p7.config import TextConfig
+        from mlx_vlm.models.step3p7.language import DecoderLayer
+
+        layer_cls = DecoderLayer
     elif _is_muse_spark(config):
         # mlx-lm's decoder block; calibration_items maps oQ's tensors to it.
         args = muse_spark_layout.calibration_args(config)
@@ -11348,9 +11357,9 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
         collapse = _streamed_hy_v4_hc_head(plan, config)
     head_weight = plan.pop(head_key)
     norm_weight = plan.pop(norm_key)
-    text_config = config.get("text_config") or config
+    args, _ = _streamed_text_args(source, config)
     hidden_size = int(head_weight.shape[1])
-    norm = nn.RMSNorm(hidden_size, eps=float(text_config.get("rms_norm_eps") or 1e-6))
+    norm = nn.RMSNorm(hidden_size, eps=float(args.rms_norm_eps))
     norm.weight = norm_weight
     head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
     head.weight = head_weight
@@ -11811,7 +11820,7 @@ def _collect_imatrix_streaming(
             is_glm5_next
             or is_hy_v4
             or _is_qwen3_5_stream(config)
-            or _stream_source_model_type(config) in ("flint", "jamba")
+            or _stream_source_model_type(config) in ("flint", "jamba", "step3p7")
         ):
             head_entries = _collect_streamed_untied_lm_head(
                 source, config, collector, working
