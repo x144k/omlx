@@ -805,6 +805,33 @@ def test_glm5_next_experts_round_trip(tmp_path, monkeypatch, level):
         assert mx.array_equal(rows[:, i : i + 1], one)
 
 
+def test_main_pass_leaves_oqh_targets_unread(tmp_path, monkeypatch):
+    from omlx import oq
+
+    source, _ = _tiny_glm5_next(tmp_path, monkeypatch)
+    read = []
+    pop = oq._DiscoveredPlan.pop
+
+    def recording_pop(self, key, *default):
+        read.append(key)
+        return pop(self, key, *default)
+
+    monkeypatch.setattr(oq._DiscoveredPlan, "pop", recording_pop)
+    out = tmp_path / "oqh"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        3.5,
+        hadamard=True,
+        imatrix_num_samples=2,
+        imatrix_seq_length=6,
+        sensitivity_map_override={0: 1, 1: 1},
+    )
+    entries = json.loads((out / "config.json").read_text())[fmt.CONFIG_KEY]["tensors"]
+    assert len(entries) == 3
+    assert [k for k in read if k.removesuffix(".weight") in entries] == []
+
+
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
 def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
     from omlx.oqh import runtime
