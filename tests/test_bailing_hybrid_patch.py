@@ -813,6 +813,44 @@ def test_oq_discovers_ling_embeddings_and_hybrid_layer_masks():
     assert _uses_quantized_source_sensitivity(config) is True
 
 
+def test_oq_imatrix_collects_mla_embed_q_past_absorbed_length():
+    bailing_hybrid = _load_patch_module()
+    from omlx.oq import (
+        OQImatrixCollector,
+        _find_model_layers,
+        _forward_layer_result,
+        _prepare_layer_inputs,
+    )
+
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(_minimal_config()))
+    tokens = mx.arange(1, bailing_hybrid._ABSORBED_MAX_L + 3, dtype=mx.int32)[None]
+    embed_fn, layers = _find_model_layers(model)
+    inputs, masks, state = _prepare_layer_inputs(
+        model, layers, tokens, embed_fn(tokens)
+    )
+    attention = layers[1].attention
+    hidden, _ = _forward_layer_result(layers[0], inputs, masks[0], state, layer_idx=0)
+    q = attention.q_proj(layers[1].input_layernorm(hidden))
+    q_nope = q.reshape(*q.shape[:2], attention.num_heads, -1)[
+        ..., : attention.qk_nope_head_dim
+    ]
+    expected = q_nope.astype(mx.float32).square().sum(axis=(0, 1))
+
+    collector = OQImatrixCollector()
+    collector.install(model)
+    try:
+        for layer_idx, layer in enumerate(layers):
+            inputs, _ = _forward_layer_result(
+                layer, inputs, masks[layer_idx], state, layer_idx=layer_idx
+            )
+    finally:
+        collector.restore(model)
+
+    entry = collector.entries["model.layers.1.attention.embed_q"]
+    assert mx.allclose(mx.array(entry.in_sum2), expected).item()
+    assert entry.counts.tolist() == [tokens.shape[1]] * attention.num_heads
+
+
 def test_pre_load_dispatch_calls_bailing_hybrid_patch(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(
