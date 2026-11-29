@@ -9807,6 +9807,7 @@ class TestStreamedCalibration:
             (None, "qwen3_5_moe", True, False, True),
             (None, "qwen3_5_text", True, False, True),
             (None, "jamba", True, False, True),
+            (None, "step3p7", True, False, True),
         ],
     )
     def test_selection(self, explicit, kind, over_budget, block_fp8, expected):
@@ -9903,6 +9904,79 @@ class TestStreamedCalibration:
         assert {mamba + "in_proj", moe + "switch_mlp.down_proj", "lm_head"} <= set(
             resident
         )
+        assert resident.keys() == streamed.keys()
+        for key, entry in resident.items():
+            np.testing.assert_array_equal(streamed[key].counts, entry.counts)
+            np.testing.assert_array_equal(streamed[key].in_sum2, entry.in_sum2)
+
+    def test_step3p7_collection_matches_resident(self, tmp_path, monkeypatch):
+        """Step3p7 streams mlx-vlm's text layers; its config omits rms_norm_eps."""
+        from mlx.utils import tree_flatten
+
+        step3p7 = pytest.importorskip("mlx_vlm.models.step3p7")
+        import omlx.oq as oq
+
+        config = {
+            "model_type": "step3p7",
+            "architectures": ["Step3p7ForConditionalGeneration"],
+            "text_config": {
+                "model_type": "step3p5",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_attention_groups": 2,
+                "head_dim": 16,
+                "num_hidden_layers": 4,
+                "vocab_size": 64,
+                "moe_layers_enum": "1,3",
+                "moe_num_experts": 4,
+                "moe_top_k": 2,
+                "moe_intermediate_size": 32,
+                "share_expert_dim": 32,
+                "sliding_window": 512,
+                "layer_types": [
+                    "full_attention",
+                    "sliding_attention",
+                    "full_attention",
+                    "sliding_attention",
+                ],
+            },
+            "vision_config": {
+                "width": 16,
+                "layers": 1,
+                "heads": 2,
+                "image_size": 4,
+                "patch_size": 2,
+            },
+        }
+        mx.random.seed(1)
+        model_config = step3p7.ModelConfig.from_dict(json.loads(json.dumps(config)))
+        model = step3p7.Model(model_config)
+        model.eval()
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+        )
+        tokens = (mx.arange(24).reshape(2, 12) * 5 % 60 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        resident, _ = oq._collect_imatrix_from_model(
+            model,
+            object(),
+            json.loads(json.dumps(config)),
+            calib_dataset=oq._OQE_CALIB_DATASET,
+            num_samples=2,
+            seq_length=12,
+        )
+        streamed, _ = oq._collect_imatrix_streaming(
+            tmp_path,
+            object(),
+            json.loads(json.dumps(config)),
+            num_samples=2,
+            seq_length=12,
+            calib_data=tokens,
+        )
+        moe = "language_model.model.layers.1.mlp."
+        assert {moe + "switch_mlp.down_proj", "language_model.lm_head"} <= set(resident)
         assert resident.keys() == streamed.keys()
         for key, entry in resident.items():
             np.testing.assert_array_equal(streamed[key].counts, entry.counts)
