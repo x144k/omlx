@@ -9061,7 +9061,7 @@ class TestQwen35TextCheckpoint:
 
         report = json.loads((output / "oq_imatrix_report.json").read_text())
         assert report["applied"]
-        assert report["missing"] == ["language_model.lm_head"]
+        assert report["missing"] == []
         assert not report["mismatched"]
         output_config = json.loads((output / "config.json").read_text())
         assert output_config["model_type"] == config["model_type"].removesuffix("_text")
@@ -9840,7 +9840,9 @@ class TestStreamedCalibration:
             tmp_path, object(), config, num_samples=2, seq_length=12, calib_data=tokens
         )
         mamba, moe = "model.layers.0.mamba.", "model.layers.1.feed_forward."
-        assert {mamba + "in_proj", moe + "switch_mlp.down_proj"} <= set(resident)
+        assert {mamba + "in_proj", moe + "switch_mlp.down_proj", "lm_head"} <= set(
+            resident
+        )
         assert resident.keys() == streamed.keys()
         for key, entry in resident.items():
             np.testing.assert_array_equal(streamed[key].counts, entry.counts)
@@ -10025,6 +10027,7 @@ class TestStreamedCalibration:
             str(source), json.loads(json.dumps(config)), num_samples=4, seq_length=4
         )
         assert "language_model.model.layers.0.linear_attn.in_proj_qkv" in resident
+        assert "language_model.lm_head" in resident
         assert ("language_model.mtp.fc" in resident) == mtp
         assert streamed.keys() == resident.keys()
         for key, entry in resident.items():
