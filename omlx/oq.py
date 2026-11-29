@@ -5204,6 +5204,20 @@ def _build_model_sanitizer(
                         lambda weights: model_module.VisionModel.sanitize(weights)
                     )
                     proxy.vision_model = _vision_proxy
+                elif model_type == "step3p7":
+                    _lm_proxy.sanitize = (
+                        lambda weights: model_module.LanguageModel.sanitize(
+                            _lm_proxy, weights
+                        )
+                    )
+                    _vision_proxy = type("_VisionProxy", (), {})()
+                    _vision_proxy.config = vision_config
+                    _vision_proxy.sanitize = (
+                        lambda weights: model_module.VisionModel.sanitize(
+                            _vision_proxy, weights
+                        )
+                    )
+                    proxy.vision_model = _vision_proxy
                 proxy.language_model = _lm_proxy
                 # Model.sanitize is an instance method (self, weights) for most
                 # VLMs, but a @staticmethod (weights) for the DeepSeek-OCR family

@@ -2896,6 +2896,66 @@ class TestDiffusionGemmaSanitizer:
         }
 
 
+class TestStep3p7Sanitizer:
+    def test_streaming_plan_runs_the_nested_tower_sanitizes(self, tmp_path):
+        """Step3p7's sanitize calls self.vision_model and self.language_model."""
+        pytest.importorskip("mlx_vlm.models.step3p7")
+        config = {
+            "model_type": "step3p7",
+            "architectures": ["Step3p7ForConditionalGeneration"],
+            "text_config": {
+                "model_type": "step3p5",
+                "hidden_size": 8,
+                "intermediate_size": 16,
+                "num_attention_heads": 2,
+                "num_attention_groups": 1,
+                "head_dim": 4,
+                "num_hidden_layers": 2,
+                "vocab_size": 32,
+                "moe_layers_enum": "1",
+                "moe_num_experts": 2,
+                "moe_top_k": 1,
+                "moe_intermediate_size": 4,
+                "share_expert_dim": 4,
+            },
+            "vision_config": {
+                "width": 8,
+                "layers": 1,
+                "heads": 2,
+                "image_size": 4,
+                "patch_size": 2,
+            },
+        }
+        path = tmp_path / "model.safetensors"
+        _write_safetensors(
+            str(path),
+            {
+                "vision_model.conv1.weight": np.zeros((8, 3, 2, 2), np.float16),
+                "vision_model.transformer.resblocks.0.attn.in_proj_weight": np.zeros(
+                    (24, 8), np.float16
+                ),
+                "model.layers.0.input_layernorm.weight": np.zeros((8,), np.float16),
+                "model.layers.1.moe.gate_proj.weight": np.zeros((2, 4, 8), np.float16),
+                "model.layers.2.eh_proj.weight": np.zeros((8, 16), np.float16),
+                "lm_head.weight": np.zeros((32, 8), np.float16),
+                "vit_large_projector.weight": np.zeros((8, 32), np.float16),
+            },
+        )
+
+        sanitize = _build_model_sanitizer(config, text_only=False)
+        plan = _discover_sanitize_plan(sanitize, _LazyTensorIndex([str(path)]))
+
+        assert set(plan) == {
+            "vision_model.conv1.weight",
+            "vision_model.transformer.0.attn.in_proj.weight",
+            "language_model.model.layers.0.input_layernorm.weight",
+            "language_model.model.layers.1.mlp.switch_mlp.gate_proj.weight",
+            "language_model.lm_head.weight",
+            "vit_large_projector.weight",
+        }
+        assert plan["vision_model.conv1.weight"]["shape"] == (8, 2, 2, 3)
+
+
 class TestLazyTensorIndex:
     @pytest.fixture
     def sf_file(self, tmp_path):
