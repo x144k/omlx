@@ -10465,6 +10465,7 @@ model and sampling defaults are managed via the admin page.
         settings.server.host = args.host
     if args.api_key is not None:
         settings.auth.api_key = args.api_key
+        settings.auth.runtime_api_key = args.api_key
     errors = settings.validate()
     if errors:
         for error in errors:

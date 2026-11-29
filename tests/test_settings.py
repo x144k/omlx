@@ -2332,6 +2332,45 @@ class TestGlobalSettings:
             assert persisted.auth.api_key == "stored-key"
             assert persisted.cache.enabled is True
 
+    @pytest.mark.parametrize(
+        ("env", "cli_args"),
+        [
+            ({"OMLX_API_KEY": "runtime-key"}, None),
+            ({}, Namespace(api_key="runtime-key")),
+        ],
+    )
+    def test_admin_save_keeps_runtime_api_key_out(
+        self, tmp_path, monkeypatch, env, cli_args
+    ):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+        from omlx.server import _server_state
+
+        stored = GlobalSettings(base_path=tmp_path)
+        stored.auth.api_key = "stored-key"
+        stored.save()
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        gs = GlobalSettings.load(base_path=tmp_path, cli_args=cli_args)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(_server_state, "api_key", gs.auth.api_key)
+
+        def save_and_read_key(request):
+            asyncio.run(
+                admin_routes.update_global_settings(
+                    request=admin_routes.GlobalSettingsRequest.model_validate(request),
+                    is_admin=True,
+                )
+            )
+            return json.loads((tmp_path / "settings.json").read_text())["auth"][
+                "api_key"
+            ]
+
+        assert save_and_read_key({}) == "stored-key"
+        assert gs.auth.api_key == "runtime-key"
+        assert save_and_read_key({"api_key": "admin-key"}) == "admin-key"
+
     def test_save_cli_overrides_reports_changed_settings(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             base_path = Path(tmpdir)
