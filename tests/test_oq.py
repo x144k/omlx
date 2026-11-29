@@ -3972,6 +3972,36 @@ class TestDiscoverSanitizePlan:
             atol=1e-3,
         )
 
+    def test_split_parts_read_their_fused_source_once(self, tmp_path, monkeypatch):
+        from omlx import oq as oq_module
+
+        path = tmp_path / "weights.safetensors"
+        fused = np.arange(4 * 8 * 3, dtype=np.float16).reshape(4, 8, 3)
+        _write_safetensors(str(path), {"experts.gate_up_proj": fused})
+        idx = _LazyTensorIndex([str(path)])
+
+        def sanitize(weights):
+            gate, up = mx.split(weights["experts.gate_up_proj"], 2, axis=-2)
+            return {
+                "switch_mlp.gate_proj.weight": mx.contiguous(gate),
+                "switch_mlp.up_proj.weight": mx.contiguous(up),
+            }
+
+        discovered = _DiscoveredPlan(_discover_sanitize_plan(sanitize, idx), idx)
+        loads = []
+        load = oq_module._LazyTensor.load
+        monkeypatch.setattr(
+            oq_module._LazyTensor,
+            "load",
+            lambda self: loads.append(self.shape) or load(self),
+        )
+        gate = discovered.pop("switch_mlp.gate_proj.weight")
+        up = discovered.pop("switch_mlp.up_proj.weight")
+
+        np.testing.assert_array_equal(np.array(gate), fused[:, :4, :])
+        np.testing.assert_array_equal(np.array(up), fused[:, 4:, :])
+        assert loads == [(4, 8, 3)]
+
     def test_concatenate_moveaxis_sanitize_replays(self, tmp_path):
         path = tmp_path / "weights.safetensors"
         tensors = {

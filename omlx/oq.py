@@ -3689,7 +3689,7 @@ class _DiscoveredPlan:
     def __init__(self, plan, lazy_index):
         self._plan = plan  # output_key -> {sources, transform, ...}
         self._lazy = lazy_index
-        self._cache = {}  # output_key -> mx.array (for multi-consumer sources)
+        self._cache = {}  # split source key -> [mx.array, parts not yet popped]
 
     def keys(self):
         return self._plan.keys()
@@ -4011,19 +4011,26 @@ class _DiscoveredPlan:
         if "split_" in transform:
             # split_N_M means take part N of M
             parts = transform.split("_")
-            arr = self._materialize_source(sources[0])
             axis = info.get("axis", 0)
             if len(parts) == 3:  # split_idx_total
                 idx, total = int(parts[1]), int(parts[2])
-                chunks = mx.split(arr, total, axis=axis)
+                src = sources[0]
+                if src not in self._cache:
+                    # Hold one fused source until its last part is popped.
+                    self._cache = {src: [self._materialize_source(src), total]}
+                held = self._cache[src]
+                held[1] -= 1
+                if held[1] == 0:
+                    del self._cache[src]
+                chunks = mx.split(held[0], total, axis=axis)
                 # Copy the part: a view keeps the whole fused source alive.
                 result = mx.contiguous(chunks[idx])
                 mx.eval(result)
-                del arr, chunks
+                del held, chunks
                 mx.clear_cache()
                 return result
             # split_idx (index-based split) — less common
-            return arr
+            return self._materialize_source(sources[0])
 
         if transform == "slice":
             raise ValueError(
