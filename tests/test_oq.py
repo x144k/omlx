@@ -9510,6 +9510,34 @@ class TestStreamedCalibration:
         second = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert not first.reused and second.reused
 
+    def test_cached_imatrix_reuses_its_sensitivity_map_at_the_same_level(
+        self, checkpoint, tmp_path, monkeypatch
+    ):
+        import omlx.oq as oq
+
+        source = checkpoint[0]
+        standalone = []
+        measure = oq._measure_sensitivity_streaming
+
+        def recording_measure(model_path, config, oq_level, **kwargs):
+            standalone.append(oq_level)
+            return measure(model_path, config, oq_level, **kwargs)
+
+        monkeypatch.setattr(oq, "_measure_sensitivity_streaming", recording_measure)
+        for name, level in (("first", 4), ("second", 4), ("third", 3)):
+            oq.quantize_oq_streaming(
+                str(source),
+                str(tmp_path / name),
+                level,
+                group_size=32,
+                enhanced=True,
+                stream_calibration=True,
+                imatrix_num_samples=2,
+                imatrix_seq_length=6,
+                imatrix_cache_path=str(tmp_path / "imatrix.npz"),
+            )
+        assert standalone == [3]
+
     @pytest.mark.parametrize("keep_mtp", [False, True])
     def test_output_preserves_ple_scale_and_reloads(
         self, checkpoint, tmp_path, monkeypatch, keep_mtp

@@ -7864,14 +7864,15 @@ def quantize_oq_streaming(
         except BaseException:
             _cleanup_ram_safe_proxy()
             raise
-        if fuse_sensitivity and not imatrix_data.reused:
-            # Fresh fused collection; a cache hit skips the sweep and the
-            # sensitivity branches below fall back to a standalone streamed
-            # measurement instead (a cached map may predate this oq_level).
-            streamed_sensitivity_map = (
-                imatrix_data.metadata.get("collection", {}).get("sensitivity_map")
-                or None
-            )
+        collection = imatrix_data.metadata.get("collection", {})
+        if fuse_sensitivity and (
+            not imatrix_data.reused
+            or collection.get("sensitivity_oq_level") == oq_level
+        ):
+            # A cache hit skips the sweep, so its map is reused only when it
+            # was measured at this oq_level; otherwise a standalone streamed
+            # measurement runs below.
+            streamed_sensitivity_map = collection.get("sensitivity_map") or None
         cb("imatrix", 18.0, "oQe imatrix calibration ready")
         imatrix_report = {
             "enabled": True,
@@ -11934,6 +11935,7 @@ def _collect_imatrix_streaming(
         scores = sens_state["scores"] if sens_state is not None else {}
         _log_streamed_sensitivity(sensitivity_oq_level, scores)
         metadata["sensitivity_map"] = scores
+        metadata["sensitivity_oq_level"] = sensitivity_oq_level
     return _oq_imatrix_entries(collector.entries, config), metadata
 
 
