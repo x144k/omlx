@@ -707,6 +707,10 @@ class AuthSettings:
     skip_api_key_verification: bool = False
     allow_unauthenticated_inference: bool = False
     sub_keys: list[SubKeyEntry] = field(default_factory=list)
+    # Runtime-only: the --api-key or OMLX_API_KEY value, which is never saved.
+    runtime_api_key: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -1393,6 +1397,7 @@ class GlobalSettings:
         # Auth settings
         if api_key := os.getenv("OMLX_API_KEY"):
             self.auth.api_key = api_key
+            self.auth.runtime_api_key = api_key
 
         # MCP settings
         if mcp_config := os.getenv("OMLX_MCP_CONFIG"):
@@ -1557,6 +1562,7 @@ class GlobalSettings:
         # Auth settings
         if include_api_key and hasattr(args, "api_key") and args.api_key is not None:
             self.auth.api_key = args.api_key
+            self.auth.runtime_api_key = args.api_key
 
         # MCP settings
         if hasattr(args, "mcp_config") and args.mcp_config is not None:
@@ -1645,6 +1651,15 @@ class GlobalSettings:
             "usage": self.usage.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
+        if (
+            self.auth.runtime_api_key is not None
+            and self.auth.api_key == self.auth.runtime_api_key
+        ):
+            path = self.base_path / "settings.json"
+            saved = (
+                json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            )
+            data["auth"]["api_key"] = saved.get("auth", {}).get("api_key")
 
         self._save_data(data)
 
