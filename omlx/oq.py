@@ -6468,6 +6468,9 @@ def _source_imatrix_signature(
     elif model_type == "jamba" or model_type in _QWEN3_5_STREAM_MODEL_TYPES:
         # Older caches have no entry for the untied output head.
         signature["layer_walk"] = "native_inputs_lm_head_v1"
+    elif model_type == "bailing_hybrid":
+        # Older caches have no entry for the MLA layers' embed_q.
+        signature["layer_walk"] = "bailing_hybrid_mla_embed_q_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
@@ -9879,8 +9882,8 @@ class _ImatrixCaptureWrapper(nn.Module):
             else:
                 self._collector.collect_dense(self._name, self._module, args[0])
         result = self._module(*args, **kwargs)
-        if args and self._name.endswith(".self_attn.q_b_proj"):
-            self._collector.collect_glm5_next_embed_q(self._name, result)
+        if args and self._name.endswith((".self_attn.q_b_proj", ".attention.q_proj")):
+            self._collector.collect_mla_embed_q(self._name, result)
         return result
 
 
@@ -10032,16 +10035,18 @@ class OQImatrixCollector:
         except Exception as e:
             logger.debug("oQe imatrix multi capture skipped for %s: %s", name, e)
 
-    def collect_glm5_next_embed_q(self, q_b_name: str, q) -> None:
-        """Capture the GLM-5.3 embed_q input from q_b_proj's exact output.
+    def collect_mla_embed_q(self, q_name: str, q) -> None:
+        """Capture an MLA embed_q input from its query projection's output.
 
         Short calibration sequences take the algebraically equivalent reverse
         embed_q path, whose activation width does not match the stored weight's
         quantization axis. Long sparse-attention requests use the forward path
-        on q_b_proj's reshaped output, so collect that tensor directly without
-        forcing calibration past the production indexer's short-prefix bypass.
+        on the query projection's reshaped output, so collect that tensor
+        directly without forcing calibration past the production indexer's
+        short-prefix bypass. Ling and DeepSeek-style query heads end in rope
+        channels that embed_q does not read.
         """
-        embed_name = q_b_name[: -len("q_b_proj")] + "embed_q"
+        embed_name = q_name.rsplit(".", 1)[0] + ".embed_q"
         module = self._prefixed_modules.get(embed_name)
         if module is None or type(module).__name__ not in _OQE_MULTI_LINEAR_CLASSES:
             return
@@ -10049,14 +10054,13 @@ class OQImatrixCollector:
             weight = module.weight
             n_heads = int(weight.shape[0])
             in_dim = self._module_in_dim(module)
-            if not getattr(q, "shape", ()) or int(q.shape[-1]) != n_heads * in_dim:
+            head_dim, remainder = divmod(int(q.shape[-1]), n_heads)
+            if remainder or head_dim < in_dim:
                 return
-            shaped_q = q.reshape(*q.shape[:-1], n_heads, in_dim)
-            self.collect_multi(embed_name, module, shaped_q)
+            shaped_q = q.reshape(*q.shape[:-1], n_heads, head_dim)
+            self.collect_multi(embed_name, module, shaped_q[..., :in_dim])
         except Exception as e:
-            logger.debug(
-                "oQe GLM-5.3 embed_q capture skipped for %s: %s", embed_name, e
-            )
+            logger.debug("oQe MLA embed_q capture skipped for %s: %s", embed_name, e)
 
     @staticmethod
     def _accumulate_switch(
