@@ -6506,8 +6506,9 @@ def _source_imatrix_signature(
         # Older caches have no entry for the untied output head.
         signature["layer_walk"] = "native_inputs_lm_head_v1"
     elif model_type == "bailing_hybrid":
-        # Older caches have no entry for the MLA layers' embed_q.
-        signature["layer_walk"] = "bailing_hybrid_mla_embed_q_v1"
+        # Older caches lack embed_q and lm_head, or fed the MTP head the
+        # pre-norm trunk hidden.
+        signature["layer_walk"] = "bailing_hybrid_heads_v2"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
@@ -10343,11 +10344,14 @@ def _collect_k2_horizon_lm_head_imatrix(model, hidden, collector) -> bool:
     )
 
 
-def _collect_jamba_lm_head_imatrix(model, hidden, collector) -> bool:
-    if str(getattr(model, "model_type", "")) != "jamba":
+def _collect_model_lm_head_imatrix(model, hidden, collector) -> bool:
+    norm_name = {"jamba": "final_layernorm", "bailing_hybrid": "norm"}.get(
+        str(getattr(model, "model_type", ""))
+    )
+    if norm_name is None:
         return False
     return _collect_untied_lm_head_imatrix(
-        model.model, hidden, collector, "lm_head", norm_name="final_layernorm"
+        model.model, hidden, collector, "lm_head", norm_name=norm_name
     )
 
 
@@ -10407,11 +10411,11 @@ def _collect_mtp_head_imatrix(
         if isinstance(mtp, (list, tuple)):
             # DeepSeek-V4 style: MTPBlock stack consuming the raw (4D)
             # trunk hidden; Model.mtp_forward wires mask/cache/embedding.
-            out = inner.mtp_forward(
-                hidden[:, :-1],
-                batch[:, 1:],
-                inner.make_mtp_cache(),
-            )
+            h = hidden[:, :-1]
+            if getattr(inner, "_omlx_mtp_head_hidden_normed", False):
+                # Ling's head decodes from the normed trunk output.
+                h = inner.model.norm(h)
+            out = inner.mtp_forward(h, batch[:, 1:], inner.make_mtp_cache())
             mx.eval(out)
             return True
         core = getattr(inner, "model", None) or inner
@@ -10637,7 +10641,7 @@ def _collect_imatrix_from_model(
                 if _is_qwen4_exp_config(config):
                     _collect_qwen4_exp_lm_head_imatrix(model, inputs, collector)
                 _collect_k2_horizon_lm_head_imatrix(model, inputs, collector)
-                _collect_jamba_lm_head_imatrix(model, inputs, collector)
+                _collect_model_lm_head_imatrix(model, inputs, collector)
                 _collect_inkling2_lm_head_imatrix(
                     model, inputs, position_ids, collector
                 )

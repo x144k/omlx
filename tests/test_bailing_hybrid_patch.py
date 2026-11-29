@@ -1034,3 +1034,48 @@ def test_oq_preserves_ling_mtp_head(tmp_path, mtp_active):
     model, _ = load_model(output, strict=True)
     assert type(model.mtp[0].eh_proj) is nn.Linear
     assert isinstance(model.mtp[0].mlp.switch_mlp.gate_proj, QuantizedSwitchLinear)
+
+
+def test_oq_imatrix_feeds_ling_heads_the_normed_trunk_hidden(mtp_active, monkeypatch):
+    bailing_hybrid = _load_patch_module()
+    import omlx.oq as oq
+
+    config = _mtp_config()
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+    model.eval()
+    mx.random.seed(0)
+    model.model.norm.weight = mx.random.uniform(0.5, 2.0, (config["hidden_size"],))
+    tokens = (mx.arange(24).reshape(2, 12) * 5 % 120 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+    entries, _ = oq._collect_imatrix_from_model(
+        model,
+        object(),
+        config,
+        calib_dataset=oq._OQE_CALIB_DATASET,
+        num_samples=2,
+        seq_length=12,
+    )
+
+    _, hidden = model(tokens, return_hidden=True)
+    _, head_output = model.mtp_forward(
+        hidden[:, :-1], tokens[:, 1:], model.make_mtp_cache(), return_hidden=True
+    )
+    head = model.mtp[0]
+    head_input = mx.concatenate(
+        [
+            head.enorm(model.model.word_embeddings(tokens[:, 1:])),
+            head.hnorm(hidden[:, :-1]),
+        ],
+        axis=-1,
+    )
+
+    def sum2(*xs):
+        return sum(x.astype(mx.float32).square().sum(axis=(0, 1)) for x in xs)
+
+    # The head's draft logits go through lm_head too.
+    for name, expected in (
+        ("lm_head", sum2(hidden, head_output)),
+        ("mtp.0.eh_proj", sum2(head_input)),
+    ):
+        assert mx.allclose(mx.array(entries[name].in_sum2), expected, rtol=1e-4).item()
