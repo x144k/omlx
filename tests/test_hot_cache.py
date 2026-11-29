@@ -15,6 +15,7 @@ from omlx.cache.paged_ssd_cache import (
     PagedSSDCacheManager,
     SharedHotCacheBudget,
     _extract_tensor_bytes,
+    _extract_tensors_bytes_batch,
 )
 
 try:
@@ -1758,3 +1759,17 @@ class TestHotCacheWriteThrough:
         settings.cache.hot_cache_write_through = True
         config = settings.to_scheduler_config()
         assert config.hot_cache_write_through is True
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+def test_batched_byte_extraction_matches_per_tensor_extraction():
+    base = mx.arange(4 * 64 * 32, dtype=mx.bfloat16).reshape(1, 4, 64, 32)
+    arrays = {
+        "layer_0_keys": base[:, :, 8:40, :] * 1.5,
+        "layer_0_values": base.astype(mx.float16)[:, :, :32, :] + 2.0,
+        "layer_1_state": mx.ones((1, 4, 16), dtype=mx.float32),
+        "layer_1_offset": mx.array([7, 11], dtype=mx.int32),
+    }
+    expected = {name: _extract_tensor_bytes(arr) for name, arr in arrays.items()}
+    assert _extract_tensors_bytes_batch(arrays) == expected
+    assert _extract_tensors_bytes_batch({}) == {}
