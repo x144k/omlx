@@ -6465,6 +6465,9 @@ def _source_imatrix_signature(
         in _NEMOTRON_H_MODEL_TYPES
     ):
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
+    elif model_type == "jamba" or model_type in _QWEN3_5_STREAM_MODEL_TYPES:
+        # Older caches have no entry for the untied output head.
+        signature["layer_walk"] = "native_inputs_lm_head_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
@@ -10134,9 +10137,11 @@ class OQImatrixCollector:
             logger.debug("oQe imatrix switch capture skipped for %s: %s", name, e)
 
 
-def _collect_untied_lm_head_imatrix(core, hidden, collector, name) -> bool:
+def _collect_untied_lm_head_imatrix(
+    core, hidden, collector, name, norm_name="norm"
+) -> bool:
     """Capture normalized head inputs without materializing vocabulary logits."""
-    norm = getattr(core, "norm", None)
+    norm = getattr(core, norm_name, None)
     if norm is None:
         norm = getattr(core, "norm_f", None)
     if core is None or norm is None:
@@ -10159,10 +10164,18 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
         return _collect_untied_lm_head_imatrix(
             getattr(text_model, "backbone", None), hidden, collector, name
         )
-    model_type = str(getattr(model, "model_type", ""))
-    if model_type not in ("glm5_next", "flint", *_HY_V4_MODEL_TYPES):
-        return False
     language_model = getattr(model, "language_model", None)
+    # mlx-vlm's Qwen3.5 sets model_type on its language model only.
+    model_type = str(
+        getattr(model, "model_type", "") or getattr(language_model, "model_type", "")
+    )
+    if model_type not in (
+        "glm5_next",
+        "flint",
+        *_HY_V4_MODEL_TYPES,
+        *_QWEN3_5_STREAM_MODEL_TYPES,
+    ):
+        return False
     core = getattr(language_model, "model", None)
     if model_type in _HY_V4_MODEL_TYPES and core is not None:
         # Hy4 collapses its streams with a learned head before the norm.
@@ -10198,6 +10211,14 @@ def _collect_k2_horizon_lm_head_imatrix(model, hidden, collector) -> bool:
         return False
     return _collect_untied_lm_head_imatrix(
         getattr(model, "model", None), hidden, collector, "lm_head"
+    )
+
+
+def _collect_jamba_lm_head_imatrix(model, hidden, collector) -> bool:
+    if str(getattr(model, "model_type", "")) != "jamba":
+        return False
+    return _collect_untied_lm_head_imatrix(
+        model.model, hidden, collector, "lm_head", norm_name="final_layernorm"
     )
 
 
@@ -10485,6 +10506,7 @@ def _collect_imatrix_from_model(
 
                 _collect_language_model_lm_head_imatrix(model, inputs, collector)
                 _collect_k2_horizon_lm_head_imatrix(model, inputs, collector)
+                _collect_jamba_lm_head_imatrix(model, inputs, collector)
                 _collect_inkling2_lm_head_imatrix(
                     model, inputs, position_ids, collector
                 )
@@ -11296,8 +11318,11 @@ def _streamed_hy_v4_hc_head(plan, config: dict):
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     """Streamed counterpart of _collect_untied_lm_head_imatrix."""
     plan = _streamed_source_plan(source, config)
-    norm_key = "language_model.model.norm.weight"
-    head_key = "language_model.lm_head.weight"
+    if _stream_source_model_type(config) == "jamba":
+        norm_key, name = "model.final_layernorm.weight", "lm_head"
+    else:
+        norm_key, name = "language_model.model.norm.weight", "language_model.lm_head"
+    head_key = f"{name}.weight"
     if head_key not in plan or norm_key not in plan:
         return 0
     collapse = None
@@ -11322,7 +11347,7 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
             h = hidden.mean(axis=2)
         else:
             h = hidden
-        collector.collect_dense("language_model.lm_head", head, norm(h))
+        collector.collect_dense(name, head, norm(h))
     del norm, head, head_weight, norm_weight, collapse
     mx.clear_cache()
     return 1 if len(collector.entries) > before else 0
@@ -11764,7 +11789,12 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if is_glm5_next or is_hy_v4 or _stream_source_model_type(config) == "flint":
+        if (
+            is_glm5_next
+            or is_hy_v4
+            or _is_qwen3_5_stream(config)
+            or _stream_source_model_type(config) in ("flint", "jamba")
+        ):
             head_entries = _collect_streamed_untied_lm_head(
                 source, config, collector, working
             )
