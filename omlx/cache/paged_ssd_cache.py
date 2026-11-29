@@ -63,7 +63,7 @@ except ImportError:
 # --- Async I/O constants ---
 # Fraction of host RAM the pending-write queue targets at saturation.
 # The queue holds raw-byte copies of KV blocks that the background
-# writer hasn't drained yet (see ``_extract_tensor_bytes`` in
+# writer hasn't drained yet (see ``_extract_tensors_bytes_batch`` in
 # ``save_block``). The hard fraction below bounds the soft floor so
 # large-block workloads cannot silently reserve an unsafe amount of RAM.
 _PENDING_WRITES_TARGET_RAM_FRACTION = 0.10
@@ -1006,6 +1006,24 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     else:
         raw = bytes(memoryview(arr))
     return raw, dtype_str, shape
+
+
+def _extract_tensors_bytes_batch(
+    arrays: dict[str, mx.array],
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    views = {
+        name: arr.view(mx.uint16) if arr.dtype == mx.bfloat16 else arr
+        for name, arr in arrays.items()
+    }
+    mx.eval(*views.values())
+    return {
+        name: (
+            bytes(memoryview(views[name])),
+            _MX_TO_ST_DTYPE[arr.dtype],
+            list(arr.shape),
+        )
+        for name, arr in arrays.items()
+    }
 
 
 def _restore_tensor_from_bytes(
@@ -2317,9 +2335,7 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = {}
-            for name, arr in arrays.items():
-                promoted_raw[name] = _extract_tensor_bytes(arr)
+            promoted_raw = _extract_tensors_bytes_batch(arrays)
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -3928,16 +3944,14 @@ class PagedSSDCacheManager(CacheManager):
             # Merge CacheList sub_count metadata
             metadata.update(cache_list_meta)
 
-            # Last-mile materialization happens in _extract_tensor_bytes.
+            # Last-mile materialization happens in _extract_tensors_bytes_batch.
             # scheduler._cleanup_finished still pre-dispatches real KV arrays,
             # but store_cache creates additional lazy slices, clones, and
             # placeholders here after that collection step. Evaluate those
             # derived arrays before memoryview() so the buffer protocol never
             # becomes the first MLX eval site on the store-cache worker thread.
             # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw = _extract_tensors_bytes_batch(arrays)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +
