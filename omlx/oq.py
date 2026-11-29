@@ -8291,6 +8291,12 @@ def quantize_oq_streaming(
                 processed_bytes += pending_scales[tensor_name].nbytes
             continue
 
+        oqh_path = tensor_name.removesuffix(".weight")
+        if oqh_path in oqh_plan:
+            # Written by the oQh pass from the original weights; counted at BF16 width.
+            processed_bytes += _tensor_shape_nbytes(named_shapes[oqh_path], 2)
+            continue
+
         # Pre-quantized source tensor at or below the target precision:
         # emit the packed mxfp4/mxfp8 form unchanged (no dequant-requant).
         handled_packed = False
@@ -8305,7 +8311,6 @@ def quantize_oq_streaming(
             src_info = all_weights.source_quant_info(tensor_name)
             if (
                 src_info is not None
-                and tensor_name.removesuffix(".weight") not in oqh_plan
                 and _should_quantize_tensor(
                     tensor_name, all_weights.plan_shape(tensor_name)
                 )
@@ -8371,11 +8376,6 @@ def quantize_oq_streaming(
                     tensor_name, config, oq_level, group_size
                 )
 
-                if tensor_name.removesuffix(".weight") in oqh_plan:
-                    # Written by the oQh pass from the original weights.
-                    del w_mx
-                    processed_bytes += tensor_bytes
-                    continue
                 if bits is not None and len(shape) >= 2 and shape[-1] % gs == 0:
                     # Cast to target dtype before quantize: scales/biases inherit
                     # the input dtype, which drives inference speed on Apple
