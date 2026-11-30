@@ -10697,8 +10697,8 @@ def _collect_imatrix_from_model(
 # under the same embed key, so the constants below serve both; qwen4_exp
 # additionally routes its layer-2 N-gram PLE table to an mmap-backed store
 # and builds its own per-layer mask schedule (see the qwen4_exp helpers
-# below). Jamba, which mlx-lm loads, keeps its text tensors under model.
-# instead, so _streamed_text_namespace dispatches on the model type. A new
+# below). Jamba and Ling, which mlx-lm loads, keep their text tensors under
+# model. instead, so _streamed_text_namespace dispatches on the model type. A new
 # layout's model_type joins _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES so
 # the calibration decision starts routing it through the streamed path.
 
@@ -10707,9 +10707,15 @@ _STREAM_EMBED_KEY = f"{_STREAM_TEXT_NAMESPACE}embed_tokens.weight"
 
 
 def _streamed_text_namespace(config: dict) -> str:
-    if _stream_source_model_type(config) == "jamba":
+    if _stream_source_model_type(config) in ("jamba", "bailing_hybrid"):
         return "model."
     return _STREAM_TEXT_NAMESPACE
+
+
+def _streamed_embed_key(config: dict) -> str:
+    if _stream_source_model_type(config) == "bailing_hybrid":
+        return "model.word_embeddings.weight"
+    return f"{_streamed_text_namespace(config)}embed_tokens.weight"
 
 
 def _streamed_layer_prefix(config: dict, layer_idx: int) -> str:
@@ -10726,7 +10732,15 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint", "jamba", "step3p7"}
+    {
+        "minimax_m3_vl",
+        "glm5_next",
+        "muse_spark",
+        "flint",
+        "jamba",
+        "step3p7",
+        "bailing_hybrid",
+    }
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10771,6 +10785,10 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
             return jamba.JambaDecoderLayer(args, layer_type, layer_idx)
 
         return jamba.ModelArgs.from_dict(config), jamba_block
+    if _stream_source_model_type(config) == "bailing_hybrid":
+        from mlx_lm.models import bailing_hybrid
+
+        return bailing_hybrid.ModelArgs.from_dict(config), bailing_hybrid.DecoderLayer
     if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         from mlx_vlm.models.qwen4_exp.config import TextConfig
         from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
@@ -10946,7 +10964,7 @@ def _iter_streamed_layer_blocks(
 def _streamed_embed_weight(source, config: dict):
     """Source the token embedding table (bf16 on disk)."""
     dp = _streamed_source_plan(source, config)
-    weight = dp.pop(f"{_streamed_text_namespace(config)}embed_tokens.weight")
+    weight = dp.pop(_streamed_embed_key(config))
     mx.eval(weight)
     return weight
 
@@ -11359,6 +11377,8 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     plan = _streamed_source_plan(source, config)
     if _stream_source_model_type(config) == "jamba":
         norm_key, name = "model.final_layernorm.weight", "lm_head"
+    elif _stream_source_model_type(config) == "bailing_hybrid":
+        norm_key, name = "model.norm.weight", "lm_head"
     else:
         norm_key, name = "language_model.model.norm.weight", "language_model.lm_head"
     head_key = f"{name}.weight"
@@ -11479,6 +11499,53 @@ def _collect_streamed_qwen3_5_mtp(
     return installed
 
 
+def _collect_streamed_bailing_hybrid_mtp(
+    source, config, collector, calib_data, working, ranges
+) -> int:
+    """Streamed counterpart of the Ling branch of _collect_mtp_head_imatrix."""
+    from mlx_lm.models.cache import KVCache
+
+    prefix = "mtp.0."
+    plan = _streamed_source_plan(source, config, preserve_mtp=True)
+    args, layer_cls = _streamed_text_args(source, config)
+    head = sys.modules[layer_cls.__module__].MTPLayer(args)
+    head.eval()
+    head.load_weights(
+        [
+            (key[len(prefix) :], plan.pop(key))
+            for key in list(plan)
+            if key.startswith(prefix)
+        ],
+        strict=True,
+    )
+    embed_weight = plan.pop(_streamed_embed_key(config))
+    embed = nn.Embedding(*embed_weight.shape)
+    embed.weight = embed_weight
+    norm = nn.RMSNorm(int(embed_weight.shape[1]), eps=float(args.rms_norm_eps))
+    norm.weight = plan.pop("model.norm.weight")
+    lm_head = None
+    if not args.tie_word_embeddings:
+        vocab_size, hidden_size = embed_weight.shape
+        lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+        lm_head.weight = plan.pop("lm_head.weight")
+    del embed_weight
+    mx.eval(head.parameters(), embed.parameters(), norm.parameters())
+    installed = collector.install(head, name_prefix=prefix)
+    try:
+        for hidden, (lo, hi) in zip(working, ranges):
+            h = norm(hidden[:, :-1, :])
+            cache = KVCache()
+            mask = create_attention_mask(h, cache, return_array=True)
+            out = head(h, embed(calib_data[lo:hi, 1:]), mask, cache)
+            if lm_head is not None:
+                # mtp_forward projects the head's output through lm_head.
+                collector.collect_dense("lm_head", lm_head, out)
+            mx.eval(out)
+    finally:
+        collector.restore(head)
+    return installed
+
+
 def _collect_imatrix_streaming(
     source,
     tokenizer,
@@ -11541,7 +11608,7 @@ def _collect_imatrix_streaming(
         require_mtp_entries
         and (
             is_qwen4_exp_model_type(_stream_source_model_type(config))
-            or _stream_source_model_type(config) == "glm5_next"
+            or _stream_source_model_type(config) in ("glm5_next", "bailing_hybrid")
             or _is_qwen3_5_stream(config)
         )
         and _has_mtp_heads(config)
@@ -11832,7 +11899,8 @@ def _collect_imatrix_streaming(
             is_glm5_next
             or is_hy_v4
             or _is_qwen3_5_stream(config)
-            or _stream_source_model_type(config) in ("flint", "jamba", "step3p7")
+            or _stream_source_model_type(config)
+            in ("flint", "jamba", "step3p7", "bailing_hybrid")
         ):
             head_entries = _collect_streamed_untied_lm_head(
                 source, config, collector, working
@@ -11845,6 +11913,8 @@ def _collect_imatrix_streaming(
                 collect_head = _collect_streamed_glm5_next_mtp
             elif _is_qwen3_5_stream(config):
                 collect_head = _collect_streamed_qwen3_5_mtp
+            elif _stream_source_model_type(config) == "bailing_hybrid":
+                collect_head = _collect_streamed_bailing_hybrid_mtp
             else:
                 collect_head = _collect_streamed_qwen4_mtp
             head_installed = collect_head(
