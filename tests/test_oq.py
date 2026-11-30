@@ -14,6 +14,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 from safetensors.numpy import save_file as np_save
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
 try:
     import mlx.core as mx
@@ -21,6 +24,8 @@ try:
     import mlx_lm.utils as mlx_lm_utils
     import mlx_vlm.utils as mlx_vlm_utils
     from mlx.utils import tree_flatten
+    from mlx_vlm.models import longcat_flash_sparse
+    from mlx_vlm.utils import load_model as vlm_load_model
 
     from omlx.oqh import loading as oqh_loading
     from omlx.oqh.trellis import TrellisExperts
@@ -9338,6 +9343,143 @@ class TestFlintCalibration:
         assert mx.isfinite(loaded(tokens[:1]).logits).all().item()
         report = json.loads((output / "oq_imatrix_report.json").read_text())
         assert report["applied"] and not report["missing"] and not report["mismatched"]
+
+
+_LONGCAT_LITE_SPARSE_DIMS = {
+    "hidden_size": 64,
+    "ffn_hidden_size": 128,
+    "expert_ffn_hidden_size": 64,
+    "moe_topk": 2,
+    "n_routed_experts": 4,
+    "zero_expert_num": 2,
+    "num_layers": 2,
+    "vocab_size": 128,
+    "max_position_embeddings": 983040,
+    "num_attention_heads": 4,
+    "kv_lora_rank": 64,
+    "q_lora_rank": 64,
+    "qk_rope_head_dim": 16,
+    "qk_nope_head_dim": 16,
+    "v_head_dim": 16,
+    "index_n_heads": 2,
+    "index_head_dim": 16,
+    "index_topk": 8,
+    "index_init_tokens": 2,
+    "index_local_tokens": 4,
+    "cli_factor": 2,
+}
+_LONGCAT_LITE_SPARSE_YARN = {
+    "factor": 120,
+    "mscale_all_dim": 1,
+    "original_max_position_embeddings": 8192,
+    "rope_type": "yarn",
+}
+
+
+def _longcat_lite_sparse_model():
+    mx.random.seed(11)
+    args = longcat_flash_sparse.ModelConfig(
+        **_LONGCAT_LITE_SPARSE_DIMS,
+        rope_scaling=_LONGCAT_LITE_SPARSE_YARN,
+        oe_vocab_size_ratio=2,
+        oe_neighbor_num=3,
+        oe_split_num=2,
+    )
+    model = longcat_flash_sparse.Model(args)
+    model.set_dtype(mx.bfloat16)
+    return model
+
+
+def _longcat_lite_sparse_checkpoint(path):
+    model = _longcat_lite_sparse_model()
+    args = model.config
+    params = dict(tree_flatten(model.language_model.parameters()))
+    embedders = len(model.language_model.model.ngram_embeddings.embedders)
+    weights = {"model.mtp.norm.weight": mx.ones((args.hidden_size,), mx.bfloat16)}
+    for key, value in params.items():
+        if ".switch_mlp." in key:
+            prefix, projection = key.split(".switch_mlp.")
+            for expert in range(args.n_routed_experts):
+                weights[f"{prefix}.experts.{expert}.{projection}"] = value[expert]
+        elif key.endswith(".embed_q.weight"):
+            prefix = key.removesuffix(".embed_q.weight")
+            unembed = params[f"{prefix}.unembed_out.weight"]
+            kv_b = mx.concatenate([value.swapaxes(-1, -2), unembed], axis=1)
+            weights[f"{prefix}.kv_b_proj.weight"] = kv_b.reshape(-1, args.kv_lora_rank)
+        elif key.endswith(".unembed_out.weight"):
+            continue
+        elif key == "model.ngram_embeddings.word_embeddings.weight":
+            weights["model.embed_tokens.weight"] = value
+        elif key.startswith("model.ngram_embeddings.embedders."):
+            weights[f"model.oe_embed_tokens{key.split('.')[3]}.weight"] = value
+        elif key == "model.ngram_embeddings.post_proj.weight":
+            for index, part in enumerate(mx.split(value, embedders, axis=1)):
+                weights[f"model.oe_embed_proj{index}.weight"] = part
+        else:
+            weights[key] = value
+    config = {
+        "model_type": "longcat_flash_lite_sparse",
+        "architectures": ["LongcatFlashSparseForCausalLM"],
+        **_LONGCAT_LITE_SPARSE_DIMS,
+        "ngram_vocab_size_ratio": 2,
+        "emb_neighbor_num": 3,
+        "emb_split_num": 2,
+        "rope_parameters": {**_LONGCAT_LITE_SPARSE_YARN, "rope_theta": 1000000.0},
+    }
+    path.mkdir()
+    mx.save_safetensors(str(path / "model.safetensors"), weights)
+    (path / "config.json").write_text(json.dumps(config))
+    vocab = {f"t{index}": index for index in range(args.vocab_size)}
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="t0"))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="t0").save_pretrained(
+        path
+    )
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+class TestLongcatFlashLiteSparseCalibration:
+    def test_layer_walk_matches_native_forward(self):
+        model = _longcat_lite_sparse_model()
+        tokens = (mx.arange(24)[None, :] % 100).astype(mx.int32)
+        embed_fn, layers = _find_model_layers(model)
+        inputs, masks, state = _prepare_layer_inputs(
+            model, layers, tokens, embed_fn(tokens)
+        )
+        for index, layer in enumerate(layers):
+            inputs, _ = _forward_layer_result(
+                layer, inputs, masks[index], state, layer_idx=index
+            )
+        core = model.language_model.model
+        assert mx.array_equal(core.norm(inputs), core(tokens)).item()
+
+    def test_oqe_proxy_output_strictly_reloads(self, tmp_path, monkeypatch):
+        source = tmp_path / "source"
+        _longcat_lite_sparse_checkpoint(source)
+        tokens = (mx.arange(8 * 24).reshape(8, 24) % 100).astype(mx.int32)
+        monkeypatch.setattr("omlx.oq._load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr(
+            "omlx.oq._calibration_memory_budget",
+            lambda *a, **kw: {
+                **_calibration_memory_budget(*a, **kw),
+                "requires_proxy": True,
+            },
+        )
+        output = tmp_path / "output"
+        quantize_oq_streaming(
+            str(source),
+            str(output),
+            4,
+            enhanced=True,
+            imatrix_strict=True,
+            imatrix_num_samples=2,
+            imatrix_seq_length=24,
+        )
+
+        loaded = vlm_load_model(output, lazy=False, strict=True)
+        assert mx.isfinite(loaded(tokens[:1]).logits).all().item()
+        report = json.loads((output / "oq_imatrix_report.json").read_text())
+        assert report["missing"] == []
+        assert report["mismatched"] == []
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")

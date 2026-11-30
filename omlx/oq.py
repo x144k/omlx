@@ -37,6 +37,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
+    from mlx_vlm.models import longcat_flash_sparse
 
     from omlx.oqh import format as oqh_format
     from omlx.oqh import remote_search
@@ -47,6 +48,9 @@ try:
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
     from omlx.patches.inkling2 import oq_layout as inkling2_layout
+    from omlx.patches.mlx_vlm_longcat_flash_sparse_compat import (
+        apply_mlx_vlm_longcat_flash_sparse_compat_patch,
+    )
     from omlx.patches.mlx_vlm_minimax_m3_compat import virtual_nvfp4 as minimax_nvfp4
     from omlx.utils.model_loading import _nextn_weight_prefixes_from_config
 
@@ -4987,6 +4991,10 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "longcat_flash_lite_sparse":
+        apply_mlx_vlm_longcat_flash_sparse_compat_patch()
+        args = longcat_flash_sparse.ModelConfig.from_dict(config)
+        return longcat_flash_sparse.Model(args).sanitize
     if config.get("model_type") == "ernie5_5_moe":
         return ernie5_5_oq.sanitizer(config)
     architectures = config.get("architectures", [])
@@ -9041,6 +9049,9 @@ def _find_model_layers(model):
             ):
                 embed_fn = lm.embed
             layers = lm.layers
+        elif hasattr(lm, "ngram_embeddings"):
+            embed_fn = lm.ngram_embeddings
+            layers = lm.layers
     elif hasattr(model, "language_model") and hasattr(
         model.language_model, "embed_tokens"
     ):
@@ -10290,6 +10301,7 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
         "glm5_next",
         "flint",
         "step3p7",
+        "longcat_flash_lite_sparse",
         *_HY_V4_MODEL_TYPES,
         *_QWEN3_5_STREAM_MODEL_TYPES,
     ):

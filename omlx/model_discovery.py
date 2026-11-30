@@ -107,6 +107,7 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
     "hy_v4_vl",
     "hy_v4_flash",
     *QWEN4_EXP_MODEL_TYPES,
+    "longcat_flash_lite_sparse",
     "minimax_m3",
     # The VLM engine's loader also reads the earlier oMLX layout of text-only
     # Muse Spark conversions.
