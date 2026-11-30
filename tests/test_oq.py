@@ -9529,6 +9529,60 @@ _QWEN3_5_STREAM_CASES = [
 ]
 
 
+def _step3p7_checkpoint(path):
+    """A small Step3p7 with dense, MoE and sliding-window layers and a vision tower."""
+    from mlx.utils import tree_flatten
+
+    step3p7 = pytest.importorskip("mlx_vlm.models.step3p7")
+    config = {
+        "model_type": "step3p7",
+        "architectures": ["Step3p7ForConditionalGeneration"],
+        "text_config": {
+            "model_type": "step3p5",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_attention_groups": 2,
+            "head_dim": 16,
+            "num_hidden_layers": 4,
+            "vocab_size": 64,
+            "moe_layers_enum": "1,3",
+            "moe_num_experts": 4,
+            "moe_top_k": 2,
+            "moe_intermediate_size": 32,
+            "share_expert_dim": 32,
+            "sliding_window": 512,
+            "layer_types": [
+                "full_attention",
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention",
+            ],
+        },
+        "vision_config": {
+            "width": 16,
+            "layers": 1,
+            "heads": 2,
+            "image_size": 4,
+            "patch_size": 2,
+        },
+    }
+    mx.random.seed(1)
+    model_config = step3p7.ModelConfig.from_dict(json.loads(json.dumps(config)))
+    model = step3p7.Model(model_config)
+    model.eval()
+    (path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    vocab = {f"t{index}": index for index in range(64)}
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="t0"))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="t0").save_pretrained(
+        path
+    )
+    return config, model
+
+
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 class TestStreamedCalibration:
     @pytest.fixture
@@ -9834,52 +9888,9 @@ class TestStreamedCalibration:
 
     def test_step3p7_collection_matches_resident(self, tmp_path, monkeypatch):
         """Step3p7 streams mlx-vlm's text layers; its config omits rms_norm_eps."""
-        from mlx.utils import tree_flatten
-
-        step3p7 = pytest.importorskip("mlx_vlm.models.step3p7")
         import omlx.oq as oq
 
-        config = {
-            "model_type": "step3p7",
-            "architectures": ["Step3p7ForConditionalGeneration"],
-            "text_config": {
-                "model_type": "step3p5",
-                "hidden_size": 64,
-                "intermediate_size": 128,
-                "num_attention_heads": 4,
-                "num_attention_groups": 2,
-                "head_dim": 16,
-                "num_hidden_layers": 4,
-                "vocab_size": 64,
-                "moe_layers_enum": "1,3",
-                "moe_num_experts": 4,
-                "moe_top_k": 2,
-                "moe_intermediate_size": 32,
-                "share_expert_dim": 32,
-                "sliding_window": 512,
-                "layer_types": [
-                    "full_attention",
-                    "sliding_attention",
-                    "full_attention",
-                    "sliding_attention",
-                ],
-            },
-            "vision_config": {
-                "width": 16,
-                "layers": 1,
-                "heads": 2,
-                "image_size": 4,
-                "patch_size": 2,
-            },
-        }
-        mx.random.seed(1)
-        model_config = step3p7.ModelConfig.from_dict(json.loads(json.dumps(config)))
-        model = step3p7.Model(model_config)
-        model.eval()
-        (tmp_path / "config.json").write_text(json.dumps(config))
-        mx.save_safetensors(
-            str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
-        )
+        config, model = _step3p7_checkpoint(tmp_path)
         tokens = (mx.arange(24).reshape(2, 12) * 5 % 60 + 1).astype(mx.int32)
         monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
         resident, _ = oq._collect_imatrix_from_model(
@@ -9904,6 +9915,30 @@ class TestStreamedCalibration:
         for key, entry in resident.items():
             np.testing.assert_array_equal(streamed[key].counts, entry.counts)
             np.testing.assert_array_equal(streamed[key].in_sum2, entry.in_sum2)
+
+    def test_step3p7_strict_oqe_keeps_the_vision_projector(self, tmp_path, monkeypatch):
+        """vit_large_projector sits outside vision_model; text calibration skips it."""
+        import omlx.oq as oq
+
+        source = tmp_path / "source"
+        source.mkdir()
+        _step3p7_checkpoint(source)
+        tokens = (mx.arange(24).reshape(2, 12) * 5 % 60 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        output = tmp_path / "output"
+        oq.quantize_oq_streaming(
+            str(source),
+            str(output),
+            4,
+            enhanced=True,
+            imatrix_strict=True,
+            imatrix_num_samples=2,
+            imatrix_seq_length=12,
+            stream_calibration=True,
+        )
+
+        loaded = vlm_load_model(output, lazy=False, strict=True)
+        assert type(loaded.vit_large_projector) is nn.Linear
 
     @pytest.mark.parametrize("nvfp4", [False, True])
     def test_muse_spark_collection_matches_resident(self, tmp_path, monkeypatch, nvfp4):
