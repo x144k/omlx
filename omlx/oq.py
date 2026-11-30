@@ -1052,6 +1052,8 @@ def _is_vision_tensor(name: str) -> bool:
             # MiniMax M3: maps merged image patches into the text space after
             # multi_modal_projector.
             "patch_merge_mlp",
+            # Step 3.7: maps the downsampled vision features into the text space.
+            "vit_large_projector",
             "visual.merger",
             "image_norm",
             "temporal_embed",
