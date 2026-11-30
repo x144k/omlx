@@ -383,6 +383,7 @@ class TestDetectModelType:
             ("cohere2_moe", "Cohere2MoeForCausalLM"),
             ("flint", "FlintForCausalLM"),
             ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
+            ("longcat_flash_lite_sparse", "LongcatFlashSparseForCausalLM"),
         ],
     )
     def test_detect_native_text_model_as_vlm(self, tmp_path, model_type, architecture):
