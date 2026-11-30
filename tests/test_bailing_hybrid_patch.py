@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
@@ -1079,3 +1080,43 @@ def test_oq_imatrix_feeds_ling_heads_the_normed_trunk_hidden(mtp_active, monkeyp
         ("mtp.0.eh_proj", sum2(head_input)),
     ):
         assert mx.allclose(mx.array(entries[name].in_sum2), expected, rtol=1e-4).item()
+
+
+def test_oq_streamed_imatrix_matches_resident(tmp_path, mtp_active, monkeypatch):
+    bailing_hybrid = _load_patch_module()
+    import omlx.oq as oq
+
+    config = _mtp_config()
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+    model.eval()
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), _checkpoint_weights(model, config)
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    tokens = (mx.arange(24).reshape(2, 12) * 5 % 120 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+    resident, _ = oq._collect_imatrix_from_model(
+        model,
+        object(),
+        config,
+        calib_dataset=oq._OQE_CALIB_DATASET,
+        num_samples=2,
+        seq_length=12,
+    )
+    streamed, _ = oq._collect_imatrix_streaming(
+        tmp_path, object(), config, num_samples=2, seq_length=12, calib_data=tokens
+    )
+
+    assert {
+        "model.layers.0.attention.q_proj",
+        "model.layers.1.attention.embed_q",
+        "model.layers.2.mlp.switch_mlp.down_proj",
+        "lm_head",
+        "mtp.0.eh_proj",
+        "mtp.0.attention.embed_q",
+    } <= set(resident)
+    assert resident.keys() == streamed.keys()
+    for key, entry in resident.items():
+        np.testing.assert_array_equal(streamed[key].counts, entry.counts)
+        np.testing.assert_array_equal(streamed[key].in_sum2, entry.in_sum2)

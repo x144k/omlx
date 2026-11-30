@@ -9866,6 +9866,7 @@ class TestStreamedCalibration:
             (None, "qwen3_5_text", True, False, True),
             (None, "jamba", True, False, True),
             (None, "step3p7", True, False, True),
+            (None, "bailing_hybrid", True, False, True),
         ],
     )
     def test_selection(self, explicit, kind, over_budget, block_fp8, expected):
