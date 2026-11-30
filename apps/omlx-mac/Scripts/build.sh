@@ -729,7 +729,7 @@ INFO_PLIST="$STAGED_APP/Contents/Info.plist"
 
 if [ -d "$ICON_BUNDLE" ] && [ -d "$XCASSETS_DIR" ]; then
     log "Compiling AppIcon.icon via actool…"
-    ACTOOL=/Applications/Xcode.app/Contents/Developer/usr/bin/actool
+    ACTOOL="$(xcrun --find actool)"
     ICON_TMP=$(mktemp -d)
     if "$ACTOOL" \
             "$XCASSETS_DIR" \
