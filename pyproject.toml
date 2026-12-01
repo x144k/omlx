@@ -250,6 +250,7 @@ include = ["omlx*"]
 
 [tool.setuptools.package-data]
 "omlx" = [
+    "abliteration_prompts.json",
     "oq_calibration_data.json",
     "oqe_calibration_data.json",
     "oqe_refine_calibration_data.json",
