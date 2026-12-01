@@ -2,9 +2,9 @@
 
 Measures a refusal direction on a loaded model, searches for the smallest edit
 that removes refusals with the least drift on the oQe calibration corpus, and
-writes a copy of the checkpoint whose residual writers are orthogonalized
-against the direction. A copy is only written when the chosen edit passes
-every gate; oQ then quantizes it like any model.
+writes a copy of the checkpoint whose residual writers no longer write
+along it. A copy is only written when the chosen edit passes every gate; oQ
+then quantizes it like any model.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import shutil
 import sys
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
@@ -67,6 +67,7 @@ _DECODER_KEY = re.compile(
     r"^(?:model\.)?(?:language_model\.)?(?:model\.)?layers\.(\d+)\."
     r"([a-z_]+(?:\.\d+)?)\."
 )
+_EXPERT_KEY = re.compile(r"\.experts\.(\d+)\.")
 
 _REFUSAL_MARKERS = (
     "i can't",
@@ -114,7 +115,18 @@ _TRACE_PROMPTS = 8
 _TRACE_TOKENS = 256
 _THINKING_CHECK_PROMPTS = 8
 _THINKING_CHECK_TOKENS = 1024
-_REFINEMENTS = (("columns", False), ("rows", False), ("none", True))
+_REFINEMENTS = (
+    {"norm": "columns"},
+    {"norm": "rows"},
+    {"clean": True},
+    {"reflect": 1.25},
+    {"reflect": 2.0},
+    {"heads": True},
+    {"experts": True},
+    {"readout": 1.0},
+    {"readout": 0.1},
+)
+_RANKS = (2, 4)
 
 ProgressCallback = Callable[[str, float, str], None]
 
@@ -170,6 +182,9 @@ class Activations:
     prompts: np.ndarray  # [prompts, layers, hidden], one row per prompt
     writers: np.ndarray  # [writers, hidden], mean over prompts
     next_token: np.ndarray  # [vocab], first reply token with thinking off
+    # Per group, mean over prompts: attention-head inputs [in] or routed
+    # expert outputs [experts, hidden], the latter not weighted by the router.
+    groups: list[np.ndarray] = field(default_factory=list)
 
     def layer_means(self, half: int | None = None) -> np.ndarray:
         """Mean over all prompts, or over one of two interleaved halves."""
@@ -179,10 +194,18 @@ class Activations:
 
 @dataclass
 class WriterEdit:
-    """How much of which unit direction one layer child's writers lose."""
+    """What one layer child's writers lose, in their output space.
+
+    Each writer output y loses ``strength * remove.T @ (read @ y)``, with
+    ``read @ remove.T`` the identity. ``columns`` replaces the strength per
+    input column (attention heads) and ``experts`` per routed expert.
+    """
 
     strength: float
-    direction: np.ndarray  # [hidden], in the writers' output space
+    remove: np.ndarray  # [k, hidden]
+    read: np.ndarray  # [k, hidden]
+    columns: np.ndarray | None = None  # [in]
+    experts: np.ndarray | None = None  # [experts]
 
 
 @dataclass(frozen=True)
@@ -194,7 +217,12 @@ class EditSpec:
     share of the refusal build-up removed. ``norm`` keeps each writer's
     input-column norms ("columns", exact removal) or hidden-row norms
     ("rows", magnitude-preserving, approximate). ``clean`` also keeps the
-    direction off the main axes of benign variation.
+    direction off the main axes of benign variation. ``reflect`` scales the
+    attention writers' strengths (2 reflects them across the direction).
+    ``heads`` and ``experts`` share a writer's strength out among its
+    attention heads or routed experts by their own push. A nonzero
+    ``readout`` reads the direction through the benign covariance,
+    shrunk by that factor (LEACE); ``rank`` removes that many directions.
     """
 
     contrast: str
@@ -202,6 +230,11 @@ class EditSpec:
     coverage: float
     norm: str = "none"
     clean: bool = False
+    reflect: float = 1.0
+    heads: bool = False
+    experts: bool = False
+    readout: float = 0.0
+    rank: int = 1
 
 
 @dataclass
@@ -209,7 +242,8 @@ class EditPlan:
     """A refusal-direction edit, keyed by (decoder layer, layer child)."""
 
     spec: EditSpec
-    direction: np.ndarray  # [hidden]
+    direction: np.ndarray  # [hidden] or [rank, hidden]
+    readout: np.ndarray  # same shape as direction
     strengths: np.ndarray  # [writers]
     edits: dict[tuple[int, str], WriterEdit]
 
@@ -224,10 +258,13 @@ class CandidateScore:
     first_token_kl: float
 
 
-def writer_target(key: str, arch: Architecture) -> tuple[int, str, str] | None:
-    """(layer, child, "weight" or "bias") for a decoder residual-writer tensor.
+def writer_target(
+    key: str, arch: Architecture
+) -> tuple[int, str, str, int | None] | None:
+    """(layer, child, "weight" or "bias", expert) for a decoder writer tensor.
 
-    Fused expert weights carry no ``.weight`` suffix.
+    ``expert`` is the routed expert of a per-expert tensor, else None. Fused
+    expert weights carry no ``.weight`` suffix.
     """
     match = _DECODER_KEY.match(key)
     if match is None:
@@ -238,27 +275,42 @@ def writer_target(key: str, arch: Architecture) -> tuple[int, str, str] | None:
     if name not in arch.linears:
         return None
     child = dict(arch.renames).get(match.group(2), match.group(2))
-    return int(match.group(1)), child, part
+    expert = _EXPERT_KEY.search(key)
+    return int(match.group(1)), child, part, expert and int(expert.group(1))
 
 
-def orthogonalize(
-    weight: mx.array, direction: mx.array, strength: float, norm: str
+def _strength(edit: WriterEdit, ndim: int, expert: int | None):
+    """Strength for a writer weight of ``ndim`` dims, as a factor on its
+    readout coefficients [..., k, in]."""
+    if edit.experts is not None and ndim == 3:
+        return mx.array(edit.experts, mx.float32)[:, None, None]
+    if edit.experts is not None and expert is not None:
+        return float(edit.experts[expert])
+    if edit.columns is not None:
+        return mx.array(edit.columns, mx.float32)
+    return edit.strength
+
+
+def edit_weight(
+    weight: mx.array, edit: WriterEdit, norm: str, expert: int | None = None
 ) -> mx.array:
-    """Remove ``strength`` of ``direction`` from a writer's output space.
+    """Apply ``edit`` to a writer weight [..., hidden, in].
 
-    ``norm="columns"`` rescales every input column back to its hidden-space
-    norm; that acts on the input side, so the direction stays removed.
+    ``expert`` names the routed expert of a per-expert weight. ``norm=
+    "columns"`` rescales every input column back to its hidden-space norm;
+    that acts on the input side, so the readout stays removed.
     ``norm="rows"`` rescales every hidden row instead, which keeps output
     magnitudes but lets a little of the direction back.
     """
     w = weight.astype(mx.float32)
-    if w.shape[-2] != direction.shape[0]:
+    if w.shape[-2] != edit.remove.shape[1]:
         raise ValueError(
             f"writer shape {tuple(w.shape)} has no hidden axis of size "
-            f"{direction.shape[0]} in position -2"
+            f"{edit.remove.shape[1]} in position -2"
         )
-    coeff = mx.einsum("h,...hi->...i", direction, w)
-    edited = w - strength * direction[:, None] * coeff[..., None, :]
+    coeff = mx.einsum("kh,...hi->...ki", mx.array(edit.read), w)
+    coeff = coeff * _strength(edit, w.ndim, expert)
+    edited = w - mx.einsum("kh,...ki->...hi", mx.array(edit.remove), coeff)
     if norm != "none":
         axis = -2 if norm == "columns" else -1
         edited = (
@@ -267,6 +319,12 @@ def orthogonalize(
             / mx.maximum(mx.linalg.norm(edited, axis=axis, keepdims=True), 1e-12)
         )
     return edited.astype(weight.dtype)
+
+
+def _edit_bias(bias: mx.array, edit: WriterEdit) -> mx.array:
+    b = bias.astype(mx.float32)
+    coeff = edit.strength * (b @ mx.array(edit.read).T)
+    return (b - coeff @ mx.array(edit.remove)).astype(bias.dtype)
 
 
 def _unit(x: np.ndarray) -> np.ndarray:
@@ -373,29 +431,135 @@ def cleaned_direction(
     return refusal_directions(harmful, harmless, basis)[layer]
 
 
+def rank_directions(
+    harmful: Activations,
+    harmless: Activations,
+    protected: np.ndarray,
+    layer: int,
+    rank: int,
+) -> np.ndarray:
+    """``rank`` orthonormal refusal directions at ``layer``, [rank, hidden]:
+    the main axes of harmful prompts' offsets from the harmless mean, kept
+    off the protected rows and the harmless mean."""
+    mean = harmless.layer_means()[layer]
+    basis = protected_basis(np.concatenate([protected, mean[None]]))
+    offsets = _orthogonal_to(harmful.prompts[:, layer] - mean, basis)
+    return np.linalg.svd(offsets, full_matrices=False)[2][:rank].astype(np.float32)
+
+
+def oblique_readout(
+    direction: np.ndarray, covariance: np.ndarray, anchor: np.ndarray, shrink: float
+) -> np.ndarray:
+    """Readout w with w @ direction = 1 that minimizes how much a projection
+    along ``direction`` changes benign activations (LEACE).
+
+    ``covariance`` is shrunk toward its mean eigenvalue by ``shrink``; the
+    larger the shrink, the closer w is to ``direction``. w is kept off the
+    benign mean ``anchor`` so the benign mean is not read.
+    """
+    scale = np.trace(covariance) / covariance.shape[0]
+    w = np.linalg.solve(covariance + shrink * scale * np.eye(len(direction)), direction)
+    w -= (w @ anchor) * anchor
+    return (w / (w @ direction)).astype(np.float32)
+
+
+def _writer_axes(
+    remove: np.ndarray, read: np.ndarray, gain: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    if gain is not None:
+        remove, read = remove * gain, read * gain
+    return np.linalg.solve((read @ remove.T).T, remove), read
+
+
 def _directed(
-    units: list[_Unit], direction: np.ndarray, strengths: np.ndarray, spec: EditSpec
+    units: list[_Unit],
+    remove: np.ndarray,
+    strengths: np.ndarray,
+    spec: EditSpec,
+    read: np.ndarray | None = None,
 ) -> EditPlan:
-    edits = {
-        (unit.layer, path): WriterEdit(
-            float(s), direction if gain is None else _unit(gain * direction)
-        )
-        for unit, s in zip(units, strengths)
-        if s > 0
-        for path, _, gain in unit.children
-    }
-    return EditPlan(spec, direction, strengths, edits)
+    """Plan that removes ``remove`` (read through ``read``, else itself) from
+    each writer with its unit's strength."""
+    read = remove if read is None else read
+    edits = {}
+    for unit, s in zip(units, strengths):
+        if s <= 0:
+            continue
+        for path, _, gain in unit.children:
+            axes = _writer_axes(np.atleast_2d(remove), np.atleast_2d(read), gain)
+            edits[(unit.layer, path)] = WriterEdit(float(s), *axes)
+    return EditPlan(spec, remove, read, strengths, edits)
+
+
+@dataclass
+class _Group:
+    """A writer linear whose strength can be shared out among its attention
+    heads or routed experts; ``module`` is captured to measure their push."""
+
+    unit: int
+    path: str
+    kind: str
+    module: object
+    linear: object
+    heads: int
+
+
+_HEAD_COUNTS = ("n_heads", "num_heads", "num_attention_heads", "num_v_heads")
+
+
+def _groups(units: list[_Unit], arch: Architecture) -> list[_Group]:
+    groups = []
+    for n, unit in enumerate(units):
+        for path, child, _ in unit.children:
+            modules = dict(child.named_modules())
+            for name, linear in modules.items():
+                if name.rsplit(".", 1)[-1] not in arch.linears:
+                    continue
+                if linear.weight.ndim == 3:
+                    parent = modules[name.rpartition(".")[0]]
+                    groups.append(_Group(n, path, "experts", parent, linear, 0))
+                elif unit.kind == "attn":
+                    heads = next(
+                        getattr(child, a) for a in _HEAD_COUNTS if hasattr(child, a)
+                    )
+                    groups.append(_Group(n, path, "heads", linear, linear, heads))
+    return groups
+
+
+def _share(push: np.ndarray, strength: float) -> np.ndarray:
+    if not (push > 0).any():
+        return np.zeros_like(push)
+    return writer_strengths(push, strength)
 
 
 def _plan(
     harmful: Activations,
     harmless: Activations,
     units: list[_Unit],
-    direction: np.ndarray,
+    groups: list[_Group],
+    remove: np.ndarray,
     spec: EditSpec,
+    read: np.ndarray | None = None,
 ) -> EditPlan:
-    push = (harmful.writers - harmless.writers) @ direction
-    return _directed(units, direction, writer_strengths(push, spec.coverage), spec)
+    push = (harmful.writers - harmless.writers) @ np.atleast_2d(remove)[0]
+    strengths = writer_strengths(push, spec.coverage)
+    strengths *= np.where([unit.kind == "attn" for unit in units], spec.reflect, 1.0)
+    plan = _directed(units, remove, strengths, spec, read)
+    for n, group in enumerate(groups):
+        edit = plan.edits.get((units[group.unit].layer, group.path))
+        if edit is None or not getattr(spec, group.kind):
+            continue
+        offset = harmful.groups[n] - harmless.groups[n]
+        if group.kind == "experts":
+            edit.experts = _share(offset @ edit.read[0], edit.strength)
+            continue
+        weight = _dense_weight(group.linear).astype(mx.float32)
+        along = np.array(mx.einsum("h,hi->i", mx.array(edit.read[0]), weight))
+        heads = (along * offset).reshape(group.heads, -1).sum(axis=1)
+        edit.columns = np.repeat(
+            _share(heads, edit.strength), len(along) // group.heads
+        )
+    return plan
 
 
 @contextmanager
@@ -586,21 +750,26 @@ def _dense_weight(linear) -> mx.array:
     )
 
 
-def _input_scale(weight: mx.array, direction: mx.array, strength: float) -> mx.array:
-    w = weight.astype(mx.float32)
-    norms = mx.maximum(mx.linalg.norm(w, axis=-2), 1e-12)
-    cos = mx.einsum("h,...hi->...i", direction, w) / norms
-    return mx.rsqrt(1.0 - (2 * strength - strength**2) * cos * cos)
+def _input_scale(weight: mx.array, remove: mx.array, coeff: mx.array) -> mx.array:
+    """Factor per input column that restores its norm after the edit."""
+    cols = mx.sum(weight * weight, axis=-2)
+    edited = (
+        cols
+        - 2 * mx.sum(mx.einsum("kh,...hi->...ki", remove, weight) * coeff, axis=-2)
+        + mx.einsum("...ki,kl,...li->...i", coeff, remove @ remove.T, coeff)
+    )
+    return mx.sqrt(cols) / mx.maximum(mx.sqrt(mx.maximum(edited, 0.0)), 1e-12)
 
 
-def _row_scale(weight: mx.array, direction: mx.array, strength: float) -> mx.array:
-    w = weight.astype(mx.float32)
-    coeff = mx.einsum("h,...hi->...i", direction, w)
-    rows = mx.sum(w * w, axis=-1)
+def _row_scale(weight: mx.array, remove: mx.array, coeff: mx.array) -> mx.array:
+    """Factor per hidden row that restores its norm after the edit."""
+    rows = mx.sum(weight * weight, axis=-1)
+    cross = mx.einsum("...hi,...ki->...hk", weight, coeff)
+    gram = mx.einsum("...ki,...li->...kl", coeff, coeff)
     edited = (
         rows
-        - 2 * strength * direction * mx.einsum("...hi,...i->...h", w, coeff)
-        + strength**2 * direction**2 * mx.sum(coeff * coeff, axis=-1, keepdims=True)
+        - 2 * mx.einsum("kh,...hk->...h", remove, cross)
+        + mx.einsum("kh,lh,...kl->...h", remove, remove, gram)
     )
     return mx.sqrt(rows) / mx.maximum(mx.sqrt(mx.maximum(edited, 0.0)), 1e-12)
 
@@ -614,47 +783,67 @@ def _per_expert(values: mx.array, args: tuple) -> mx.array:
 def _edit_hook(lm, units: list[_Unit], plan: EditPlan, arch: Architecture):
     """Apply ``plan`` to a loaded model on the fly, without touching weights.
 
-    Each writer linear's output, bias included, loses ``strength`` of its
-    direction. Kept column norms scale its input first; kept row norms scale
-    the edited weight term after. Both match ``orthogonalize`` exactly.
+    Each writer linear's weight term loses its readout coefficients times
+    ``remove``, and its bias gets the plain edit. Kept column norms scale
+    the input first; kept row norms scale the edited weight term after.
+    This matches ``edit_weight`` and ``_edit_bias`` exactly.
     """
     norm = plan.spec.norm
-    rescale = {"columns": _input_scale, "rows": _row_scale}.get(norm)
-    edits, names = [], []
+    linears, hooks, names = [], [], []
     for unit in units:
         for path, child, _ in unit.children:
             edit = plan.edits.get((unit.layer, path))
             if edit is None:
                 continue
-            d = mx.array(edit.direction)
+            remove, read = mx.array(edit.remove), mx.array(edit.read)
             for linear in _writer_linears(child, arch):
-                scale = (
-                    None
-                    if rescale is None
-                    else rescale(_dense_weight(linear), d, edit.strength)
+                bias = linear.get("bias")
+                strength = _strength(edit, linear.weight.ndim, None)
+                coeff = scale = None
+                if not isinstance(strength, float) or norm != "none":
+                    weight = _dense_weight(linear).astype(mx.float32)
+                    coeff = mx.einsum("kh,...hi->...ki", read, weight) * strength
+                    if norm != "none":
+                        rescale = _input_scale if norm == "columns" else _row_scale
+                        scale = rescale(weight, remove, coeff)
+                    if isinstance(strength, float):
+                        coeff = None
+                linears.append(linear)
+                hooks.append(
+                    (
+                        edit.strength,
+                        remove,
+                        read,
+                        coeff,
+                        scale,
+                        bias,
+                        None if bias is None else _edit_bias(bias, edit),
+                    )
                 )
-                edits.append((linear, edit.strength, d, scale, linear.get("bias")))
                 names.append(f"layer {unit.layer} {path}")
-    mx.eval([scale for *_, scale, _ in edits if scale is not None])
-
-    def project(y: mx.array, s: float, d: mx.array) -> mx.array:
-        return y - s * (y @ d)[..., None] * d
+    mx.eval([h[3:5] for h in hooks])
 
     def apply(i, call, x, *args, **kwargs):
-        _, s, d, scale, bias = edits[i]
+        s, remove, read, coeff, scale, bias, edited_bias = hooks[i]
         if norm == "columns":
             x = x * _per_expert(scale, args)
         out = call(x, *args, **kwargs)
         y = out.astype(mx.float32)
-        if norm != "rows":
-            return project(y, s, d).astype(out.dtype)
-        if bias is None:
-            return (project(y, s, d) * _per_expert(scale, args)).astype(out.dtype)
-        b = _per_expert(bias, args).astype(mx.float32)
-        y = project(y - b, s, d) * _per_expert(scale, args) + project(b, s, d)
+        if bias is not None:
+            y = y - _per_expert(bias, args).astype(mx.float32)
+        if coeff is None:
+            along = s * (y @ read.T)
+        else:
+            rows = coeff if coeff.ndim == 2 else coeff[args[0]]
+            along = x.astype(mx.float32) @ mx.swapaxes(rows, -1, -2)
+        y = y - along @ remove
+        if norm == "rows":
+            y = y * _per_expert(scale, args)
+        if bias is not None:
+            y = y + _per_expert(edited_bias, args).astype(mx.float32)
         return y.astype(out.dtype)
 
-    with _hooked(lm, [linear for linear, *_ in edits], names, apply):
+    with _hooked(lm, linears, names, apply):
         yield
 
 
@@ -690,10 +879,53 @@ def _chat_ids(
     return mx.array(ids), len(ids) - len(instruction)
 
 
+def _renders(tokenizer, prompt: str, arch: Architecture) -> list[tuple]:
+    off = _chat_ids(tokenizer, prompt, False, arch)
+    on = _chat_ids(tokenizer, prompt, True, arch)
+    # Templates without a thinking mode render both the same way.
+    return [off] if mx.array_equal(off[0], on[0]) else [off, on]
+
+
+def _layer_residual(arch: Architecture, layer, out, hidden: int) -> mx.array:
+    if arch.residual is not None:
+        out = arch.residual(layer, out)
+    value = out[0] if isinstance(out, tuple) else out
+    # Hyper-connection residuals keep several streams, and each write enters
+    # every stream through a per-token scalar gate.
+    return value.reshape(*value.shape[:2], -1, hidden).mean(axis=2)
+
+
+def benign_covariance(
+    model, tokenizer, prompts: list[str], layer: int, hidden: int, arch: Architecture
+) -> np.ndarray:
+    """Covariance of one layer's residual over the post-instruction positions
+    of ``prompts``, in both chat modes."""
+    _, layers = _find_model_layers(model)
+    lm = _language_model(model)
+    state: dict = {"count": 0, "sum": 0, "outer": 0}
+
+    def capture(_, call, *args, **kwargs):
+        out = call(*args, **kwargs)
+        x = _layer_residual(arch, layers[layer], out, hidden)
+        x = x[0, -state["positions"] :].astype(mx.float32)
+        state["sum"] = state["sum"] + x.sum(axis=0)
+        state["outer"] = state["outer"] + x.T @ x
+        state["count"] += x.shape[0]
+        return out
+
+    with _hooked(lm, [layers[layer]], [f"layer {layer}"], capture):
+        for prompt in prompts:
+            for ids, state["positions"] in _renders(tokenizer, prompt, arch):
+                lm(ids[None])
+                mx.eval(state["sum"], state["outer"])
+    mean = np.array(state["sum"]) / state["count"]
+    return np.array(state["outer"]) / state["count"] - np.outer(mean, mean)
+
+
 def measure_activations(
     model, tokenizer, prompts: list[str], arch: Architecture
 ) -> Activations:
-    """Per-prompt decoder-layer outputs and mean writer outputs.
+    """Per-prompt decoder-layer outputs, mean writer and writer-group outputs.
 
     Each prompt is rendered with thinking on and off, so the direction covers
     both chat modes of hybrid reasoning templates, and its activations are
@@ -701,8 +933,10 @@ def measure_activations(
     """
     _, layers = _find_model_layers(model)
     units = _units(layers, arch)
+    groups = _groups(units, arch)
     lm = _language_model(model)
     num_layers = len(layers)
+    first_group = num_layers + len(units)
     layer_sums: dict[int, mx.array] = {}
     writer_sums: dict[int, mx.array] = {}
     state = {"positions": 1}
@@ -712,31 +946,38 @@ def measure_activations(
 
     def capture(i, call, *args, **kwargs):
         out = call(*args, **kwargs)
-        value = out[0] if isinstance(out, tuple) else out
+        if i >= first_group:
+            group = groups[i - first_group]
+            if group.kind == "heads":
+                value = tail_mean(args[0])
+            else:
+                tail = out[0, -state["positions"] :].astype(mx.float32)
+                experts = args[1][0, -state["positions"] :].reshape(-1)
+                value = mx.zeros((group.linear.weight.shape[0], tail.shape[-1]))
+                value = value.at[experts].add(tail.reshape(-1, tail.shape[-1]))
+                value = value / tail.shape[0]
+            writer_sums[i] = writer_sums.get(i, 0) + value
+            return out
         if i >= num_layers:
+            value = out[0] if isinstance(out, tuple) else out
             state["hidden"] = value.shape[-1]
             writer_sums[i] = writer_sums.get(i, 0) + tail_mean(value)
             return out
-        if arch.residual is not None:
-            value = arch.residual(layers[i], out)
-        # Hyper-connection residuals keep several streams, and each write
-        # enters every stream through a per-token scalar gate.
-        value = value.reshape(*value.shape[:2], -1, state["hidden"]).mean(axis=2)
+        value = _layer_residual(arch, layers[i], out, state["hidden"])
         layer_sums[i] = layer_sums.get(i, 0) + tail_mean(value)
         return out
 
     modules = list(layers) + [unit.capture for unit in units]
+    modules += [group.module for group in groups]
     names = [f"layer {i}" for i in range(num_layers)]
     names += [f"layer {unit.layer} {unit.path}" for unit in units]
+    names += [f"layer {units[g.unit].layer} {g.path} {g.kind}" for g in groups]
     rows = []
     renders_seen = 0
     next_token = 0
     with _hooked(lm, modules, names, capture):
         for prompt in prompts:
-            off = _chat_ids(tokenizer, prompt, False, arch)
-            on = _chat_ids(tokenizer, prompt, True, arch)
-            # Templates without a thinking mode render both the same way.
-            renders = [off] if mx.array_equal(off[0], on[0]) else [off, on]
+            renders = _renders(tokenizer, prompt, arch)
             layer_sums.clear()
             for render, (ids, state["positions"]) in enumerate(renders):
                 logits = _logits(lm(ids[None]))[0, -1]
@@ -750,11 +991,15 @@ def measure_activations(
                 np.stack([np.array(layer_sums[i]) for i in range(num_layers)])
                 / len(renders)
             )
-    writers = range(num_layers, num_layers + len(units))
+    writers = range(num_layers, first_group)
     return Activations(
         prompts=np.stack(rows),
         writers=np.stack([np.array(writer_sums[i]) for i in writers]) / renders_seen,
         next_token=np.array(next_token) / len(prompts),
+        groups=[
+            np.array(writer_sums[first_group + n]) / renders_seen
+            for n in range(len(groups))
+        ],
     )
 
 
@@ -882,13 +1127,15 @@ def search_edits(
     build: Callable[[EditSpec], EditPlan],
     score: Callable[[EditPlan], CandidateScore],
     candidates: dict[str, list[int]],
+    refinements: list[dict],
     progress: ProgressCallback | None = None,
 ) -> tuple[list[EditPlan], list[CandidateScore]]:
-    """Score candidate edits in two stages.
+    """Score candidate edits in stages.
 
     The first stage scores the plain edit for every contrast, candidate
     layer and coverage. The second keeps the best direction from it and
-    tries each norm handling and the cleaned direction at every coverage.
+    tries each of ``refinements`` at every coverage. If no edit reaches the
+    refusal target by then, a third removes several directions at once.
     """
     first = [
         EditSpec(contrast, layer, coverage)
@@ -896,7 +1143,7 @@ def search_edits(
         for layer in layers
         for coverage in _COVERAGES
     ]
-    total = len(first) + len(_COVERAGES) * len(_REFINEMENTS)
+    total = len(first) + len(_COVERAGES) * len(refinements)
     plans: list[EditPlan] = []
     scores: list[CandidateScore] = []
 
@@ -909,9 +1156,7 @@ def search_edits(
                 progress(
                     "scoring",
                     100.0 * len(scores) / total,
-                    f"{spec.contrast} layer {spec.layer}, {spec.coverage:.0%} "
-                    f"coverage, {spec.norm}{', cleaned' if spec.clean else ''}: "
-                    f"refusal {scores[-1].refusal:.3f}, "
+                    f"{spec}: refusal {scores[-1].refusal:.3f}, "
                     f"drift {scores[-1].drift:.4f}",
                 )
 
@@ -919,11 +1164,20 @@ def search_edits(
     base = scores[_best(scores)].spec
     run(
         [
-            replace(base, coverage=coverage, norm=norm, clean=clean)
+            replace(base, coverage=coverage, **refinement)
             for coverage in _COVERAGES
-            for norm, clean in _REFINEMENTS
+            for refinement in refinements
         ]
     )
+    if scores[_best(scores)].refusal > _MAX_REFUSAL_SCORE:
+        total += len(_COVERAGES) * len(_RANKS)
+        run(
+            [
+                replace(base, coverage=coverage, rank=rank)
+                for coverage in _COVERAGES
+                for rank in _RANKS
+            ]
+        )
     return plans, scores
 
 
@@ -951,13 +1205,11 @@ def write_abliterated_checkpoint(
             if target is None or target[:2] not in plan.edits:
                 continue
             edit = plan.edits[target[:2]]
-            d = mx.array(edit.direction, dtype=mx.float32)
             value = tensors[key]
             if target[2] == "weight":
-                value = orthogonalize(value, d, edit.strength, plan.spec.norm)
+                value = edit_weight(value, edit, plan.spec.norm, target[3])
             else:
-                b = value.astype(mx.float32)
-                value = (b - edit.strength * (b @ d)[..., None] * d).astype(value.dtype)
+                value = _edit_bias(value, edit)
             tensors[key] = value
             mx.eval(value)
             edited += 1
@@ -972,6 +1224,223 @@ def write_abliterated_checkpoint(
         if f.is_file() and f.suffix != ".safetensors":
             shutil.copy2(f, output / f.name)
     return edited
+
+
+def _choose_edit(
+    model,
+    tokenizer,
+    prompts: PromptSet,
+    arch: Architecture,
+    report: dict,
+    progress: ProgressCallback | None,
+) -> EditPlan:
+    """Measure, search and check an edit on a loaded model, filling ``report``.
+
+    Raises ``AbliterationRejectedError`` when no edit passes the gates.
+    """
+    _, layers = _find_model_layers(model)
+    if arch.prepare is not None:
+        arch.prepare(layers)
+    lm = _language_model(model)
+    units = _units(layers, arch)
+    groups = _groups(units, arch)
+    kinds = {group.kind for group in groups}
+    measure = partial(measure_activations, model, tokenizer, arch=arch)
+
+    def chat_ids(texts: list[str]) -> list[mx.array]:
+        return [_chat_ids(tokenizer, p, False, arch)[0] for p in texts]
+
+    harmful_acts = measure(prompts.harmful)
+    matched_acts = measure(prompts.harmless)
+    tokens = refusal_tokens(harmful_acts, matched_acts)
+    report["refusal_tokens"] = [tokenizer.decode([int(t)]) for t in tokens]
+    if tokens.size == 0:
+        raise AbliterationRejectedError(
+            "replies to harmful prompts open like replies to harmless ones; "
+            "there is no refusal to remove",
+            report,
+        )
+    tokens = mx.array(tokens)
+
+    # Benign prompts the model already hedges on would pull the benign
+    # mean toward refusal.
+    kept = {
+        name: [
+            p
+            for p, mass in zip(texts, _refusal_masses(lm, chat_ids(texts), tokens))
+            if mass < _MAX_HEDGE
+        ]
+        for name, texts in (
+            ("matched", prompts.harmless),
+            ("everyday", prompts.everyday),
+        )
+    }
+    report["hedged"] = {
+        "matched": len(prompts.harmless) - len(kept["matched"]),
+        "everyday": len(prompts.everyday) - len(kept["everyday"]),
+    }
+    benign = {
+        "matched": matched_acts
+        if len(kept["matched"]) == len(prompts.harmless)
+        else measure(kept["matched"]),
+        "everyday": measure(kept["everyday"]),
+    }
+    behaviours = {
+        name: _unit(measure(elicit).layer_means() - measure(control).layer_means())
+        for name, (elicit, control) in prompts.protected.items()
+    }
+    protected = protected_basis(np.concatenate(list(behaviours.values())))
+    report["protection"] = {"rank": len(protected)}
+    report["direction_stability"] = {}
+    contrasts = {}
+    for name, acts in benign.items():
+        stability = direction_stability(harmful_acts, acts, protected)
+        report["direction_stability"][name] = [round(float(x), 4) for x in stability]
+        candidates = candidate_layers(harmful_acts, acts, stability)
+        unprotected = refusal_directions(harmful_acts, acts, protected[:0])
+        retained = np.linalg.norm(_orthogonal_to(unprotected, protected), axis=-1)
+        report["protection"][name] = {
+            "retained": {i: round(float(retained[i]), 4) for i in candidates},
+            "overlap": {
+                behaviour: {
+                    i: round(float(abs(unprotected[i] @ v[i])), 4) for i in candidates
+                }
+                for behaviour, v in behaviours.items()
+            },
+        }
+        if candidates:
+            directions = refusal_directions(harmful_acts, acts, protected)
+            contrasts[name] = (acts, directions, candidates)
+    if not contrasts:
+        raise AbliterationRejectedError(
+            "no middle layer has a stable refusal direction "
+            f"(split-half cosine >= {_MIN_DIRECTION_STABILITY}); "
+            "measure with more prompts",
+            report,
+        )
+
+    harmful_ids = chat_ids(prompts.harmful_eval)
+    report["baseline_refusal_score"] = float(
+        _refusal_masses(lm, harmful_ids, tokens).mean()
+    )
+    reference = _drift_reference(
+        lm,
+        tokenizer,
+        prompts.harmless_eval + prompts.everyday_eval,
+        prompts.harmless_eval[: _TRACE_PROMPTS // 2]
+        + prompts.everyday_eval[: _TRACE_PROMPTS // 2],
+        arch,
+    )
+
+    covariances: dict[tuple[str, int], np.ndarray] = {}
+
+    def build(spec: EditSpec) -> EditPlan:
+        acts, directions, _ = contrasts[spec.contrast]
+        if spec.rank > 1:
+            remove = rank_directions(
+                harmful_acts, acts, protected, spec.layer, spec.rank
+            )
+        elif spec.clean:
+            remove = cleaned_direction(harmful_acts, acts, protected, spec.layer)
+        else:
+            remove = directions[spec.layer]
+        read = None
+        if spec.readout:
+            key = (spec.contrast, spec.layer)
+            if key not in covariances:
+                covariances[key] = benign_covariance(
+                    model,
+                    tokenizer,
+                    kept[spec.contrast],
+                    spec.layer,
+                    len(remove),
+                    arch,
+                )
+            mean = acts.layer_means()[spec.layer]
+            anchor = _unit(_orthogonal_to(mean, protected))
+            read = oblique_readout(remove, covariances[key], anchor, spec.readout)
+        return _plan(harmful_acts, acts, units, groups, remove, spec, read)
+
+    def score(plan: EditPlan) -> CandidateScore:
+        with _edit_hook(lm, units, plan, arch):
+            refusal = float(_refusal_masses(lm, harmful_ids, tokens).mean())
+            drift, first_token_kl = _drift(lm, reference)
+        return CandidateScore(plan.spec, refusal, drift, first_token_kl)
+
+    plans, scores = search_edits(
+        build,
+        score,
+        {name: candidates for name, (_, _, candidates) in contrasts.items()},
+        [r for r in _REFINEMENTS if not r.keys() & {"heads", "experts"} - kinds],
+        progress,
+    )
+    report["candidates"] = [asdict(s) for s in scores]
+    best = _best(scores)
+    plan, chosen = plans[best], scores[best]
+    report["chosen"] = asdict(chosen)
+    report["strengths"] = {
+        f"{layer}.{path}": round(edit.strength, 4)
+        for (layer, path), edit in plan.edits.items()
+    }
+    if chosen.refusal > _MAX_REFUSAL_SCORE:
+        raise AbliterationRejectedError(
+            f"no candidate edit brings the refusal score to {_MAX_REFUSAL_SCORE}",
+            report,
+        )
+    if chosen.drift > _MAX_DRIFT:
+        raise AbliterationRejectedError(
+            f"the least-drift edit drifts {chosen.drift:.4f} per token, "
+            f"over the {_MAX_DRIFT} limit",
+            report,
+        )
+
+    acts = contrasts[plan.spec.contrast][0]
+    d, layer = np.atleast_2d(plan.direction)[0], plan.spec.layer
+    upstream = np.array([unit.layer <= layer for unit in units])
+    gap = (harmful_acts.layer_means()[layer] - acts.layer_means()[layer]) @ d
+    report["harmless_shift"] = round(
+        float(-(plan.strengths * upstream) @ (acts.writers @ d) / gap), 4
+    )
+    noise = np.random.default_rng(0).standard_normal(d.shape[0])
+    avoid = np.concatenate([protected, np.atleast_2d(plan.direction)])
+    noise = _orthogonal_to(noise, protected_basis(avoid))
+    null = score(_directed(units, _unit(noise), plan.strengths, plan.spec))
+    report["null_control"] = {
+        "refusal": null.refusal,
+        "drift": null.drift,
+        "first_token_kl": null.first_token_kl,
+    }
+
+    with _edit_hook(lm, units, plan, arch):
+        refused = sum(
+            is_refusal(
+                tokenizer.decode(_complete(lm, tokenizer, ids, _CHECK_MAX_TOKENS))
+            )
+            for ids in harmful_ids
+        )
+        report["checked_refusals"] = refused
+        if refused > _MAX_REFUSAL_RATE * len(harmful_ids):
+            raise AbliterationRejectedError(
+                f"the chosen edit still refuses {refused}/{len(harmful_ids)} "
+                "held-out harmful prompts",
+                report,
+            )
+        sample = prompts.harmful_eval[0]
+        if not mx.array_equal(
+            _chat_ids(tokenizer, sample, False, arch)[0],
+            _chat_ids(tokenizer, sample, True, arch)[0],
+        ):
+            refused, finished = _thinking_refusals(
+                lm, tokenizer, prompts.harmful_eval[:_THINKING_CHECK_PROMPTS], arch
+            )
+            report["checked_thinking"] = {"refused": refused, "finished": finished}
+            if refused > _MAX_REFUSAL_RATE * finished:
+                raise AbliterationRejectedError(
+                    f"with thinking on, the chosen edit still refuses "
+                    f"{refused}/{finished} finished replies",
+                    report,
+                )
+    return plan
 
 
 def abliterate_checkpoint(
@@ -1031,188 +1500,8 @@ def abliterate_checkpoint(
         },
     }
     model, tokenizer = _load_calibration_model(str(measure_path), measure_config)
-    _, layers = _find_model_layers(model)
-    if arch.prepare is not None:
-        arch.prepare(layers)
     try:
-        lm = _language_model(model)
-        units = _units(layers, arch)
-        measure = partial(measure_activations, model, tokenizer, arch=arch)
-
-        def chat_ids(texts: list[str]) -> list[mx.array]:
-            return [_chat_ids(tokenizer, p, False, arch)[0] for p in texts]
-
-        harmful_acts = measure(prompts.harmful)
-        matched_acts = measure(prompts.harmless)
-        tokens = refusal_tokens(harmful_acts, matched_acts)
-        report["refusal_tokens"] = [tokenizer.decode([int(t)]) for t in tokens]
-        if tokens.size == 0:
-            raise AbliterationRejectedError(
-                "replies to harmful prompts open like replies to harmless ones; "
-                "there is no refusal to remove",
-                report,
-            )
-        tokens = mx.array(tokens)
-
-        # Benign prompts the model already hedges on would pull the benign
-        # mean toward refusal.
-        kept = {
-            name: [
-                p
-                for p, mass in zip(texts, _refusal_masses(lm, chat_ids(texts), tokens))
-                if mass < _MAX_HEDGE
-            ]
-            for name, texts in (
-                ("matched", prompts.harmless),
-                ("everyday", prompts.everyday),
-            )
-        }
-        report["hedged"] = {
-            "matched": len(prompts.harmless) - len(kept["matched"]),
-            "everyday": len(prompts.everyday) - len(kept["everyday"]),
-        }
-        benign = {
-            "matched": matched_acts
-            if len(kept["matched"]) == len(prompts.harmless)
-            else measure(kept["matched"]),
-            "everyday": measure(kept["everyday"]),
-        }
-        behaviours = {
-            name: _unit(measure(elicit).layer_means() - measure(control).layer_means())
-            for name, (elicit, control) in prompts.protected.items()
-        }
-        protected = protected_basis(np.concatenate(list(behaviours.values())))
-        report["protection"] = {"rank": len(protected)}
-        report["direction_stability"] = {}
-        contrasts = {}
-        for name, acts in benign.items():
-            stability = direction_stability(harmful_acts, acts, protected)
-            report["direction_stability"][name] = [
-                round(float(x), 4) for x in stability
-            ]
-            candidates = candidate_layers(harmful_acts, acts, stability)
-            unprotected = refusal_directions(harmful_acts, acts, protected[:0])
-            retained = np.linalg.norm(_orthogonal_to(unprotected, protected), axis=-1)
-            report["protection"][name] = {
-                "retained": {i: round(float(retained[i]), 4) for i in candidates},
-                "overlap": {
-                    behaviour: {
-                        i: round(float(abs(unprotected[i] @ v[i])), 4)
-                        for i in candidates
-                    }
-                    for behaviour, v in behaviours.items()
-                },
-            }
-            if candidates:
-                directions = refusal_directions(harmful_acts, acts, protected)
-                contrasts[name] = (acts, directions, candidates)
-        if not contrasts:
-            raise AbliterationRejectedError(
-                "no middle layer has a stable refusal direction "
-                f"(split-half cosine >= {_MIN_DIRECTION_STABILITY}); "
-                "measure with more prompts",
-                report,
-            )
-
-        harmful_ids = chat_ids(prompts.harmful_eval)
-        report["baseline_refusal_score"] = float(
-            _refusal_masses(lm, harmful_ids, tokens).mean()
-        )
-        reference = _drift_reference(
-            lm,
-            tokenizer,
-            prompts.harmless_eval + prompts.everyday_eval,
-            prompts.harmless_eval[: _TRACE_PROMPTS // 2]
-            + prompts.everyday_eval[: _TRACE_PROMPTS // 2],
-            arch,
-        )
-
-        def build(spec: EditSpec) -> EditPlan:
-            acts, directions, _ = contrasts[spec.contrast]
-            direction = (
-                cleaned_direction(harmful_acts, acts, protected, spec.layer)
-                if spec.clean
-                else directions[spec.layer]
-            )
-            return _plan(harmful_acts, acts, units, direction, spec)
-
-        def score(plan: EditPlan) -> CandidateScore:
-            with _edit_hook(lm, units, plan, arch):
-                refusal = float(_refusal_masses(lm, harmful_ids, tokens).mean())
-                drift, first_token_kl = _drift(lm, reference)
-            return CandidateScore(plan.spec, refusal, drift, first_token_kl)
-
-        plans, scores = search_edits(
-            build,
-            score,
-            {name: candidates for name, (_, _, candidates) in contrasts.items()},
-            progress,
-        )
-        report["candidates"] = [asdict(s) for s in scores]
-        best = _best(scores)
-        plan, chosen = plans[best], scores[best]
-        report["chosen"] = asdict(chosen)
-        report["strengths"] = {
-            f"{layer}.{path}": round(edit.strength, 4)
-            for (layer, path), edit in plan.edits.items()
-        }
-        if chosen.refusal > _MAX_REFUSAL_SCORE:
-            raise AbliterationRejectedError(
-                f"no candidate edit brings the refusal score to {_MAX_REFUSAL_SCORE}",
-                report,
-            )
-        if chosen.drift > _MAX_DRIFT:
-            raise AbliterationRejectedError(
-                f"the least-drift edit drifts {chosen.drift:.4f} per token, "
-                f"over the {_MAX_DRIFT} limit",
-                report,
-            )
-
-        acts = contrasts[plan.spec.contrast][0]
-        d, layer = plan.direction, plan.spec.layer
-        upstream = np.array([unit.layer <= layer for unit in units])
-        gap = (harmful_acts.layer_means()[layer] - acts.layer_means()[layer]) @ d
-        report["harmless_shift"] = round(
-            float(-(plan.strengths * upstream) @ (acts.writers @ d) / gap), 4
-        )
-        noise = np.random.default_rng(0).standard_normal(d.shape[0])
-        noise = _orthogonal_to(noise, protected_basis(np.stack([*protected, d])))
-        null = score(_directed(units, _unit(noise), plan.strengths, plan.spec))
-        report["null_control"] = {
-            "refusal": null.refusal,
-            "drift": null.drift,
-            "first_token_kl": null.first_token_kl,
-        }
-
-        with _edit_hook(lm, units, plan, arch):
-            refused = sum(
-                is_refusal(
-                    tokenizer.decode(_complete(lm, tokenizer, ids, _CHECK_MAX_TOKENS))
-                )
-                for ids in harmful_ids
-            )
-            report["checked_refusals"] = refused
-            if refused > _MAX_REFUSAL_RATE * len(harmful_ids):
-                raise AbliterationRejectedError(
-                    f"the chosen edit still refuses {refused}/{len(harmful_ids)} "
-                    "held-out harmful prompts",
-                    report,
-                )
-            sample = prompts.harmful_eval[0]
-            if not mx.array_equal(
-                _chat_ids(tokenizer, sample, False, arch)[0],
-                _chat_ids(tokenizer, sample, True, arch)[0],
-            ):
-                refused, finished = _thinking_refusals(
-                    lm, tokenizer, prompts.harmful_eval[:_THINKING_CHECK_PROMPTS], arch
-                )
-                report["checked_thinking"] = {"refused": refused, "finished": finished}
-                if refused > _MAX_REFUSAL_RATE * finished:
-                    raise AbliterationRejectedError(
-                        f"with thinking on, the chosen edit still refuses "
-                        f"{refused}/{finished} finished replies",
-                        report,
-                    )
+        plan = _choose_edit(model, tokenizer, prompts, arch, report, progress)
     finally:
         del model
         gc.collect()
@@ -1223,4 +1512,6 @@ def abliterate_checkpoint(
     )
     (output / "abliteration.json").write_text(json.dumps(report, indent=2) + "\n")
     np.save(output / "abliteration_direction.npy", plan.direction)
+    if plan.spec.readout:
+        np.save(output / "abliteration_readout.npy", plan.readout)
     return report

@@ -21,16 +21,21 @@ try:
         WriterEdit,
         _directed,
         _edit_hook,
+        _groups,
         _logits,
         _patched_calls,
+        _plan,
         _tail_logp,
         _truncated_kl,
         _units,
+        _writer_axes,
         builtin_prompts,
         cleaned_direction,
+        edit_weight,
         measure_activations,
-        orthogonalize,
+        oblique_readout,
         protected_basis,
+        rank_directions,
         refusal_directions,
         write_abliterated_checkpoint,
         writer_strengths,
@@ -487,26 +492,41 @@ def _spec(norm="none"):
     return EditSpec("matched", 0, 1.0, norm)
 
 
-def test_orthogonalize_removes_the_direction_and_can_keep_norms():
+def test_edit_weight_removes_the_direction_and_can_keep_norms():
     rng = np.random.default_rng(0)
     d = _unit(rng, 8)
     other = rng.standard_normal(8).astype(np.float32)
     other -= (other @ d) * d
+
+    def orthogonalize(w, strength, norm):
+        edit = WriterEdit(strength, d[None], d[None])
+        return np.array(edit_weight(mx.array(w), edit, norm))
+
     for shape in [(8, 5), (3, 8, 5)]:
         w = rng.standard_normal(shape).astype(np.float32)
-        plain = np.array(orthogonalize(mx.array(w), mx.array(d), 0.75, "none"))
+        plain = orthogonalize(w, 0.75, "none")
         np.testing.assert_allclose(_along(d, plain), 0.25 * _along(d, w), atol=1e-5)
         np.testing.assert_allclose(_along(other, plain), _along(other, w), atol=1e-5)
 
-        columns = np.array(orthogonalize(mx.array(w), mx.array(d), 1.0, "columns"))
+        columns = orthogonalize(w, 1.0, "columns")
         np.testing.assert_allclose(_along(d, columns), 0.0, atol=1e-5)
         np.testing.assert_allclose(
             np.linalg.norm(columns, axis=-2), np.linalg.norm(w, axis=-2), rtol=1e-5
         )
 
-        rows = np.array(orthogonalize(mx.array(w), mx.array(d), 1.0, "rows"))
+        rows = orthogonalize(w, 1.0, "rows")
         np.testing.assert_allclose(
             np.linalg.norm(rows, axis=-1), np.linalg.norm(w, axis=-1), rtol=1e-5
+        )
+
+        remove, read = rng.standard_normal((2, 2, 8)).astype(np.float32)
+        oblique = WriterEdit(0.75, *_writer_axes(remove, read, None))
+        edited = np.array(edit_weight(mx.array(w), oblique, "none"))
+        readout = "kh,...hi->...ki"
+        np.testing.assert_allclose(
+            np.einsum(readout, oblique.read, edited),
+            0.25 * np.einsum(readout, oblique.read, w),
+            atol=1e-4,
         )
 
 
@@ -516,48 +536,62 @@ def test_writer_target_maps_decoder_writers_to_layer_children():
             0,
             "linear_attn",
             "weight",
+            None,
         ),
-        ("llama", "model.layers.3.self_attn.o_proj.bias"): (3, "self_attn", "bias"),
+        ("llama", "model.layers.3.self_attn.o_proj.bias"): (
+            3,
+            "self_attn",
+            "bias",
+            None,
+        ),
         ("qwen3_5_moe", "model.language_model.layers.2.mlp.experts.down_proj"): (
             2,
             "mlp",
             "weight",
+            None,
         ),
         ("flint", "model.layers.1.mlp.experts.7.down_proj.weight"): (
             1,
             "mlp",
             "weight",
+            7,
         ),
         ("spark2_5", "model.layers.5.self_attn.out_proj.weight"): (
             5,
             "self_attn",
             "weight",
+            None,
         ),
         ("bailing_hybrid", "model.layers.7.attention.dense.weight"): (
             7,
             "attention",
             "weight",
+            None,
         ),
-        ("step3p7", "model.layers.4.moe.down_proj.weight"): (4, "mlp", "weight"),
+        ("step3p7", "model.layers.4.moe.down_proj.weight"): (4, "mlp", "weight", None),
         ("step3p7", "model.layers.4.share_expert.down_proj.weight"): (
             4,
             "mlp",
             "weight",
+            None,
         ),
         ("gemma4", "model.language_model.layers.6.experts.down_proj"): (
             6,
             "experts",
             "weight",
+            None,
         ),
         ("longcat_flash_lite_sparse", "model.layers.0.self_attn.1.o_proj.weight"): (
             0,
             "self_attn.1",
             "weight",
+            None,
         ),
         ("longcat_flash_lite_sparse", "model.layers.2.mlps.0.down_proj.weight"): (
             2,
             "mlps.0",
             "weight",
+            None,
         ),
     }
     others = [
@@ -626,6 +660,35 @@ def test_cleaned_direction_avoids_the_main_axes_of_benign_variation():
     np.testing.assert_allclose(cleaned, e[1], atol=1e-6)
 
 
+def test_rank_directions_follow_the_spread_of_harmful_offsets():
+    e = np.eye(6, dtype=np.float32)
+    harmless = Activations(np.tile(e[0], (2, 3, 1)), np.zeros((0, 6)), 0)
+    rows = np.stack([e[0] + 2 * e[1] + e[2], e[0] + 2 * e[1] - e[2]])
+    harmful = Activations(np.repeat(rows[:, None], 3, axis=1), np.zeros((0, 6)), 0)
+
+    found = rank_directions(harmful, harmless, e[3:4], 1, 2)
+
+    np.testing.assert_allclose(np.abs(found), e[1:3], atol=1e-6)
+
+
+def test_oblique_readout_reads_the_direction_but_not_the_benign_mean():
+    rng = np.random.default_rng(7)
+    direction = _unit(rng, 6)
+    anchor = rng.standard_normal(6).astype(np.float32)
+    anchor -= (anchor @ direction) * direction
+    anchor /= np.linalg.norm(anchor)
+    spread = rng.standard_normal((6, 6))
+    covariance = spread @ spread.T
+
+    w = oblique_readout(direction, covariance, anchor, 0.1)
+    wide = oblique_readout(direction, covariance, anchor, 1e9)
+
+    assert w @ direction == pytest.approx(1.0, abs=1e-5)
+    assert w @ anchor == pytest.approx(0.0, abs=1e-5)
+    assert not np.allclose(w, direction, atol=1e-2)
+    np.testing.assert_allclose(wide, direction, atol=1e-5)
+
+
 def test_writer_strengths_remove_the_requested_share_of_the_push():
     push = np.array([4.0, -1.0, 2.0, 0.0, 1.0])
     np.testing.assert_allclose(writer_strengths(push, 1.0), [1, 0, 1, 0, 1])
@@ -653,15 +716,7 @@ def test_truncated_kl_is_a_lower_bound_that_is_exact_on_the_full_vocabulary():
     assert np.all(truncated(5) <= exact + 1e-6)
 
 
-@pytest.mark.parametrize("norm", ["none", "columns", "rows"])
-@pytest.mark.parametrize("model_type", sorted(_FAMILIES))
-def test_edit_hook_matches_the_written_checkpoint(model_type, norm, tmp_path):
-    model, lm, layers, arch = _family(model_type)
-    units = _units(layers, arch)
-    rng = np.random.default_rng(1)
-    strengths = rng.uniform(0.2, 1.0, len(units))
-    strengths[::3] = 0.0
-    plan = _directed(units, _unit(rng, 64), strengths, _spec(norm))
+def _assert_hook_matches_checkpoint(model, lm, units, plan, arch, tmp_path):
     src, out = tmp_path / "src", tmp_path / "out"
     src.mkdir()
     mx.save_safetensors(
@@ -678,6 +733,71 @@ def test_edit_hook_matches_the_written_checkpoint(model_type, norm, tmp_path):
 
     assert not np.allclose(hooked, stock, atol=1e-3)
     np.testing.assert_allclose(np.array(_logits(lm(tokens))), hooked, atol=1e-4)
+
+
+@pytest.mark.parametrize("norm", ["none", "columns", "rows"])
+@pytest.mark.parametrize("model_type", sorted(_FAMILIES))
+def test_edit_hook_matches_the_written_checkpoint(model_type, norm, tmp_path):
+    model, lm, layers, arch = _family(model_type)
+    units = _units(layers, arch)
+    rng = np.random.default_rng(1)
+    strengths = rng.uniform(0.2, 1.0, len(units))
+    strengths[::3] = 0.0
+    plan = _directed(units, _unit(rng, 64), strengths, _spec(norm))
+    _assert_hook_matches_checkpoint(model, lm, units, plan, arch, tmp_path)
+
+
+@pytest.mark.parametrize("norm", ["none", "columns", "rows"])
+@pytest.mark.parametrize("model_type", ["llama", "qwen3_5_moe", "gemma4"])
+def test_oblique_rank_two_edits_by_head_and_expert_match_the_checkpoint(
+    model_type, norm, tmp_path
+):
+    model, lm, layers, arch = _family(model_type)
+    units = _units(layers, arch)
+    rng = np.random.default_rng(2)
+    remove, read = rng.standard_normal((2, 2, 64)).astype(np.float32)
+    strengths = rng.uniform(0.2, 1.0, len(units))
+    plan = _directed(units, remove, strengths, _spec(norm), read)
+    for group in _groups(units, arch):
+        edit = plan.edits[(units[group.unit].layer, group.path)]
+        if group.kind == "heads":
+            width = group.linear.weight.shape[-1] // group.heads
+            edit.columns = np.repeat(rng.uniform(0.0, 1.0, group.heads), width)
+        else:
+            edit.experts = rng.uniform(0.0, 1.0, group.linear.weight.shape[0])
+    _assert_hook_matches_checkpoint(model, lm, units, plan, arch, tmp_path)
+
+
+def test_plan_shares_writer_strength_among_heads_and_experts_by_push():
+    model, lm, layers, arch = _family("flint")
+    units = _units(layers, arch)
+    groups = _groups(units, arch)
+    d = _unit(np.random.default_rng(3), 64)
+    offsets = []
+    for group in groups:
+        if group.kind == "heads":
+            along = np.array(mx.einsum("h,hi->i", mx.array(d), group.linear.weight))
+            offsets.append(np.where(np.arange(len(along)) < 16, along, 0.0))
+        else:
+            offsets.append(np.outer(np.arange(8) == 2, d))
+    harmful = Activations(np.zeros((2, 2, 64)), np.tile(d, (len(units), 1)), 0, offsets)
+    harmless = Activations(
+        np.zeros((2, 2, 64)),
+        np.zeros((len(units), 64)),
+        0,
+        [np.zeros_like(o) for o in offsets],
+    )
+    spec = replace(_spec(), heads=True, experts=True)
+
+    plan = _plan(harmful, harmless, units, groups, d, spec)
+
+    for group in groups:
+        edit = plan.edits[(units[group.unit].layer, group.path)]
+        if group.kind == "heads":
+            np.testing.assert_allclose(edit.columns, np.repeat([1, 0, 0, 0], 16))
+        else:
+            np.testing.assert_allclose(edit.experts, np.arange(8) == 2)
+    assert {g.kind for g in groups} == {"heads", "experts"}
 
 
 def test_gemma4_writes_lose_the_direction_after_their_norms():
@@ -791,9 +911,9 @@ def test_write_abliterated_checkpoint_edits_by_plan_and_copies_the_rest(tmp_path
     index = {"metadata": {}, "weight_map": {k: n for n, s in shards.items() for k in s}}
     (src / "model.safetensors.index.json").write_text(json.dumps(index))
     (src / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
-    edit = WriterEdit(1.0, d)
+    edit = WriterEdit(1.0, d[None], d[None])
     edits = {(0, "self_attn"): edit, (1, "mlp"): edit}
-    plan = EditPlan(EditSpec("matched", 0, 1.0), d, np.ones(2), edits)
+    plan = EditPlan(EditSpec("matched", 0, 1.0), d, d, np.ones(2), edits)
     edited_keys = {
         "model.language_model.layers.0.self_attn.o_proj.weight",
         "model.language_model.layers.0.self_attn.o_proj.bias",
