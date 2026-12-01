@@ -10,12 +10,14 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
 
     from omlx.abliteration import (
-        _output_hook,
-        _project_writes,
-        _writer_modules,
+        EditPlan,
+        _edit_hook,
+        _tail_logp,
+        _truncated_kl,
         is_writer_tensor,
         orthogonalize,
         write_abliterated_checkpoint,
+        writer_strengths,
     )
     from omlx.oq import _find_model_layers
 
@@ -82,16 +84,26 @@ def _qwen3_5_moe_model():
     return qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(config))
 
 
-def test_orthogonalize_removes_the_direction_from_linear_and_fused_writers():
+def _plan(direction, attn, mlp, preserve_norm):
+    return EditPlan(0, 1.0, preserve_norm, direction, np.array(attn), np.array(mlp))
+
+
+def test_orthogonalize_removes_the_direction_and_can_keep_column_norms():
     rng = np.random.default_rng(0)
     d = _unit(rng, 8)
     other = rng.standard_normal(8).astype(np.float32)
     other -= (other @ d) * d
     for shape in [(8, 5), (3, 8, 5)]:
         w = rng.standard_normal(shape).astype(np.float32)
-        out = np.array(orthogonalize(mx.array(w), mx.array(d), 0.75))
-        np.testing.assert_allclose(_along(d, out), 0.25 * _along(d, w), atol=1e-5)
-        np.testing.assert_allclose(_along(other, out), _along(other, w), atol=1e-5)
+        plain = np.array(orthogonalize(mx.array(w), mx.array(d), 0.75, False))
+        np.testing.assert_allclose(_along(d, plain), 0.25 * _along(d, w), atol=1e-5)
+        np.testing.assert_allclose(_along(other, plain), _along(other, w), atol=1e-5)
+
+        kept = np.array(orthogonalize(mx.array(w), mx.array(d), 1.0, True))
+        np.testing.assert_allclose(_along(d, kept), 0.0, atol=1e-5)
+        np.testing.assert_allclose(
+            np.linalg.norm(kept, axis=-2), np.linalg.norm(w, axis=-2), rtol=1e-5
+        )
 
 
 def test_is_writer_tensor_selects_the_residual_writers():
@@ -116,30 +128,67 @@ def test_is_writer_tensor_selects_the_residual_writers():
     assert [k for k in writers + others if is_writer_tensor(k)] == writers
 
 
+def test_writer_strengths_remove_the_requested_share_of_the_push():
+    push = np.array([4.0, -1.0, 2.0, 0.0, 1.0])
+    np.testing.assert_allclose(writer_strengths(push, 1.0), [1, 0, 1, 0, 1])
+
+    half = writer_strengths(push, 0.5)
+    positive = np.maximum(push, 0)
+    assert half @ positive / positive.sum() == pytest.approx(0.5, abs=1e-6)
+    np.testing.assert_allclose(half, [2 / 3, 0, 1 / 3, 0, 1 / 6], atol=1e-6)
+
+
+def test_truncated_kl_is_a_lower_bound_that_is_exact_on_the_full_vocabulary():
+    rng = np.random.default_rng(4)
+    ref = mx.array(rng.standard_normal((3, 50)).astype(np.float32))
+    new = mx.array(rng.standard_normal((3, 50)).astype(np.float32))
+    p = ref - mx.logsumexp(ref, axis=-1, keepdims=True)
+    q = new - mx.logsumexp(new, axis=-1, keepdims=True)
+    exact = np.array(mx.sum(mx.exp(p) * (p - q), axis=-1))
+
+    def truncated(k):
+        top = mx.argpartition(-p, k - 1, axis=-1)[:, :k]
+        top_logp = mx.take_along_axis(p, top, axis=-1)
+        return np.array(_truncated_kl(top, top_logp, _tail_logp(top_logp), new))
+
+    np.testing.assert_allclose(truncated(50), exact, atol=1e-4)
+    assert np.all(truncated(5) <= exact + 1e-6)
+
+
+@pytest.mark.parametrize("preserve_norm", [False, True])
 @pytest.mark.parametrize("make_model", [_qwen3_5_model, _qwen3_5_moe_model])
-def test_projected_writes_match_orthogonalized_weights(make_model):
+def test_edit_hook_matches_orthogonalized_weights(make_model, preserve_norm):
     mx.random.seed(3)
     model = make_model()
     mx.eval(model.parameters())
     lm = model.language_model
     _, layers = _find_model_layers(model)
-    d = mx.array(_unit(np.random.default_rng(1), 64))
-    tokens = mx.array([[3, 9, 27, 5, 15, 7]])
+    plan = _plan(
+        _unit(np.random.default_rng(1), 64),
+        [0.0, 1.0, 0.5, 0.25],
+        [0.8, 0.0, 1.0, 0.4],
+        preserve_norm,
+    )
+    d = mx.array(plan.direction)
+    # 40 tokens send the MoE block down its sorted-expert path.
+    tokens = mx.array([[(7 * i + 3) % 96 for i in range(40)]])
 
     stock = np.array(lm(tokens))
-    with _output_hook(_writer_modules(layers), _project_writes(d, 0.8)):
-        projected = np.array(lm(tokens))
+    with _edit_hook(layers, plan):
+        hooked = np.array(lm(tokens))
     edited = [
-        (k, orthogonalize(v, d, 0.8) if is_writer_tensor(k) else v)
+        (k, orthogonalize(v, d, plan.strength(k), preserve_norm))
+        if is_writer_tensor(k) and plan.strength(k) > 0
+        else (k, v)
         for k, v in tree_flatten(model.parameters())
     ]
     model.update(tree_unflatten(edited))
 
-    assert not np.allclose(projected, stock, atol=1e-3)
-    np.testing.assert_allclose(np.array(lm(tokens)), projected, atol=1e-4)
+    assert not np.allclose(hooked, stock, atol=1e-3)
+    np.testing.assert_allclose(np.array(lm(tokens)), hooked, atol=1e-4)
 
 
-def test_write_abliterated_checkpoint_edits_writers_and_copies_the_rest(tmp_path):
+def test_write_abliterated_checkpoint_edits_by_plan_and_copies_the_rest(tmp_path):
     rng = np.random.default_rng(2)
     d = _unit(rng, 8)
     shards = {
@@ -169,15 +218,20 @@ def test_write_abliterated_checkpoint_edits_writers_and_copies_the_rest(tmp_path
     index = {"metadata": {}, "weight_map": {k: n for n, s in shards.items() for k in s}}
     (src / "model.safetensors.index.json").write_text(json.dumps(index))
     (src / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+    plan = _plan(d, [1.0, 0.0], [0.0, 1.0], False)
+    edited_keys = {
+        "model.language_model.layers.0.self_attn.o_proj.weight",
+        "mtp.layers.0.mlp.down_proj.weight",
+    }
 
-    assert write_abliterated_checkpoint(src, out, d, 1.0) == 3
+    assert write_abliterated_checkpoint(src, out, plan) == 2
 
     for name in shards:
         tensors, metadata = mx.load(str(out / name), return_metadata=True)
         assert metadata == {"format": "pt"}
         for key, value in tensors.items():
             value = np.array(value)
-            if is_writer_tensor(key):
+            if key in edited_keys:
                 np.testing.assert_allclose(_along(d, value), 0.0, atol=1e-5)
             else:
                 np.testing.assert_array_equal(value, originals[key])
