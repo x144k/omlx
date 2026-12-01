@@ -2,7 +2,7 @@
 
 import json
 import tomllib
-from dataclasses import astuple
+from dataclasses import astuple, replace
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +11,7 @@ import pytest
 try:
     import mlx.core as mx
     import mlx.nn as nn
-    from mlx.utils import tree_flatten, tree_unflatten
+    from mlx.utils import tree_flatten
 
     from omlx.abliteration import (
         ARCHITECTURES,
@@ -19,12 +19,16 @@ try:
         EditPlan,
         EditSpec,
         WriterEdit,
+        _directed,
         _edit_hook,
+        _logits,
+        _patched_calls,
         _tail_logp,
         _truncated_kl,
         _units,
         builtin_prompts,
         cleaned_direction,
+        measure_activations,
         orthogonalize,
         protected_basis,
         refusal_directions,
@@ -97,15 +101,390 @@ def _qwen3_5_moe_model():
     return qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(config))
 
 
-def _plan(units, direction, attn, mlp, norm):
-    per_kind = {"attn": attn, "mlp": mlp}
-    strengths = np.array([per_kind[u.kind][u.layer] for u in units])
-    edits = {
-        (u.layer, u.path): WriterEdit(s, direction)
-        for u, s in zip(units, strengths)
-        if s > 0
+def _qwen3_model():
+    from mlx_lm.models import qwen3
+
+    args = qwen3.ModelArgs(
+        model_type="qwen3",
+        hidden_size=64,
+        num_hidden_layers=2,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        rms_norm_eps=1e-6,
+        vocab_size=96,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+        rope_theta=10000.0,
+    )
+    return qwen3.Model(args)
+
+
+def _llama_model():
+    from mlx_lm.models import llama
+
+    args = llama.ModelArgs(
+        model_type="llama",
+        hidden_size=64,
+        num_hidden_layers=2,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        rms_norm_eps=1e-6,
+        vocab_size=96,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+        attention_bias=True,
+        mlp_bias=True,
+    )
+    return llama.Model(args)
+
+
+def _spark2_5_model():
+    from mlx_lm.models import spark2_5
+
+    args = spark2_5.ModelArgs(
+        model_type="spark2_5",
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=96,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        rope_parameters={
+            "sliding_attention": {"rope_theta": 10000.0},
+            "full_attention": {"rope_theta": 10000.0},
+        },
+    )
+    return spark2_5.Model(args)
+
+
+def _flint_model():
+    from mlx_vlm.models.flint import Model, ModelConfig
+
+    config = ModelConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=96,
+        layer_types=["full_attention", "sliding_attention"],
+        sliding_window=16,
+        mlp_only_layers=[0],
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+    )
+    return Model(config)
+
+
+def _gemma4_model():
+    from mlx_vlm.models.gemma4 import Model, ModelConfig, TextConfig, VisionConfig
+
+    text = TextConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        intermediate_size=128,
+        num_attention_heads=4,
+        head_dim=16,
+        global_head_dim=32,
+        num_key_value_heads=2,
+        num_kv_shared_layers=0,
+        hidden_size_per_layer_input=0,
+        vocab_size=96,
+        vocab_size_per_layer_input=96,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        use_double_wide_mlp=False,
+        enable_moe_block=True,
+        num_experts=8,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+    )
+    vision = VisionConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=16,
+        patch_size=4,
+        position_embedding_size=64,
+    )
+    config = ModelConfig(
+        text_config=text, vision_config=vision, vocab_size=96, hidden_size=64
+    )
+    return Model(config)
+
+
+def _step3p7_model():
+    from mlx_vlm.models.step3p7 import Model, ModelConfig, TextConfig, VisionConfig
+
+    text = TextConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        vocab_size=96,
+        num_attention_heads=4,
+        num_attention_groups=2,
+        head_dim=16,
+        intermediate_size=128,
+        sliding_window=16,
+        layer_types=["full_attention", "sliding_attention"],
+        partial_rotary_factors=[0.5, 1.0],
+        attention_other_setting={
+            "num_attention_heads": 8,
+            "num_attention_groups": 2,
+        },
+        use_head_wise_attn_gate=True,
+        moe_num_experts=4,
+        moe_top_k=2,
+        moe_intermediate_size=32,
+        share_expert_dim=32,
+        moe_layers_enum="1",
+    )
+    vision = VisionConfig(
+        width=32, layers=1, heads=2, image_size=56, patch_size=14, mlp_ratio=2.0
+    )
+    return Model(ModelConfig(text_config=text, vision_config=vision, vocab_size=96))
+
+
+def _longcat_flash_lite_sparse_model():
+    from mlx_vlm.models.longcat_flash_sparse import Model, ModelConfig
+
+    config = ModelConfig(
+        attention_method="LSA",
+        hidden_size=64,
+        ffn_hidden_size=128,
+        expert_ffn_hidden_size=32,
+        moe_topk=2,
+        n_routed_experts=4,
+        zero_expert_num=2,
+        num_layers=2,
+        vocab_size=96,
+        num_attention_heads=4,
+        kv_lora_rank=32,
+        q_lora_rank=48,
+        qk_rope_head_dim=8,
+        qk_nope_head_dim=16,
+        v_head_dim=16,
+        index_n_heads=2,
+        index_head_dim=16,
+        index_topk=8,
+        oe_vocab_size_ratio=2,
+    )
+    return Model(config)
+
+
+def _bailing_hybrid_model():
+    import importlib
+
+    from omlx.patches.bailing_hybrid import apply_bailing_hybrid_patch
+
+    apply_bailing_hybrid_patch()
+    bailing_hybrid = importlib.import_module("mlx_lm.models.bailing_hybrid")
+    config = {
+        "model_type": "bailing_hybrid",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "num_shared_experts": 1,
+        "n_group": 1,
+        "topk_group": 1,
+        "first_k_dense_replace": 1,
+        "layer_group_size": 2,
+        "group_norm_size": 1,
+        "vocab_size": 96,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 512,
+        "routed_scaling_factor": 1.0,
+        "head_dim": 16,
+        "kv_lora_rank": 16,
+        "qk_rope_head_dim": 8,
+        "qk_nope_head_dim": 8,
+        "v_head_dim": 16,
+        "short_conv_kernel_size": 3,
     }
-    return EditPlan(EditSpec("matched", 0, 1.0, norm), direction, strengths, edits)
+    return bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+
+
+def _qwen4_exp_model():
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models import qwen4_exp
+
+    text = qwen4_exp.TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=3,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=32,
+        moe_intermediate_size=32,
+        rms_norm_eps=1e-6,
+        vocab_size=96,
+        max_position_embeddings=512,
+        hc_count=4,
+        hc_lowrank=8,
+        layer_types=["linear_attention", "full_attention"],
+        ple_layer_ids=[1],
+        ple_embed_dim=32,
+        ple_conv_kernel_size=3,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=17,
+        make_ngram_vocab_size_divisible_by=4,
+        split_ngram_parts=4,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=64,
+        indexer_compress_ratio=2,
+        eos_token_id=1,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [2, 3, 3],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 1.0,
+        },
+    )
+    vision = qwen4_exp.VisionConfig(
+        model_type="qwen4_exp",
+        depth=1,
+        hidden_size=32,
+        intermediate_size=64,
+        out_hidden_size=64,
+        num_heads=4,
+        patch_size=14,
+        in_channels=3,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        num_position_embeddings=16,
+        deepstack_visual_indexes=[],
+    )
+    config = qwen4_exp.ModelConfig(
+        text_config=text,
+        vision_config=vision,
+        model_type="qwen4_exp",
+        image_token_id=92,
+        video_token_id=93,
+        vision_start_token_id=90,
+        vision_end_token_id=91,
+        vocab_size=96,
+    )
+    return qwen4_exp.Model(config)
+
+
+def _glm5_next_model():
+    from omlx.patches.mlx_vlm_glm5_next_compat import (
+        apply_mlx_vlm_glm5_next_compat_patch,
+    )
+
+    apply_mlx_vlm_glm5_next_compat_patch()
+    from mlx_vlm.models import glm5_next
+
+    text = glm5_next.TextConfig(
+        model_type="glm5_next_text",
+        vocab_size=96,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        routed_scaling_factor=2.5,
+        kv_lora_rank=32,
+        q_lora_rank=32,
+        qk_rope_head_dim=0,
+        v_head_dim=16,
+        qk_nope_head_dim=16,
+        num_experts_per_tok=2,
+        first_k_dense_replace=1,
+        max_position_embeddings=512,
+        rms_norm_eps=1e-5,
+        index_topk=16,
+        index_head_dim=16,
+        index_n_heads=2,
+        layer_types=[
+            "linear_attention",
+            "deepseek_sparse_attention",
+            "linear_attention",
+            "deepseek_sparse_attention",
+        ],
+        mlp_layer_types=["dense", "sparse", "sparse", "sparse"],
+        linear_attn_config={
+            "num_heads": 4,
+            "head_dim": 16,
+            "short_conv_kernel_size": 4,
+            "gate_lower_bound": -5.0,
+            "kda_layers": [0, 2],
+            "full_attn_layers": [1, 3],
+        },
+        index_kpool=4,
+        hc_mult=4,
+        num_nextn_predict_layers=0,
+    )
+    return glm5_next.Model(
+        glm5_next.ModelConfig(text_config=text, model_type="glm5_next")
+    )
+
+
+_FAMILIES = {
+    "qwen3": _qwen3_model,
+    "qwen3_5": _qwen3_5_model,
+    "qwen3_5_moe": _qwen3_5_moe_model,
+    "llama": _llama_model,
+    "spark2_5": _spark2_5_model,
+    "flint": _flint_model,
+    "gemma4": _gemma4_model,
+    "step3p7": _step3p7_model,
+    "longcat_flash_lite_sparse": _longcat_flash_lite_sparse_model,
+    "bailing_hybrid": _bailing_hybrid_model,
+    "qwen4_exp": _qwen4_exp_model,
+    "glm5_next": _glm5_next_model,
+}
+
+
+def _family(model_type):
+    mx.random.seed(3)
+    model = _FAMILIES[model_type]()
+    mx.eval(model.parameters())
+    arch = ARCHITECTURES[model_type]
+    _, layers = _find_model_layers(model)
+    if arch.prepare is not None:
+        arch.prepare(layers)
+    return model, getattr(model, "language_model", model), layers, arch
+
+
+def _spec(norm="none"):
+    return EditSpec("matched", 0, 1.0, norm)
 
 
 def test_orthogonalize_removes_the_direction_and_can_keep_norms():
@@ -274,48 +653,89 @@ def test_truncated_kl_is_a_lower_bound_that_is_exact_on_the_full_vocabulary():
     assert np.all(truncated(5) <= exact + 1e-6)
 
 
-def _edited_parameters(model, plan, arch):
-    edited = []
-    for key, value in tree_flatten(model.parameters()):
-        target = writer_target(key, arch)
-        if target is not None and target[:2] in plan.edits:
-            edit = plan.edits[target[:2]]
-            d = mx.array(edit.direction)
-            value = orthogonalize(value, d, edit.strength, plan.spec.norm)
-        edited.append((key, value))
-    return tree_unflatten(edited)
-
-
 @pytest.mark.parametrize("norm", ["none", "columns", "rows"])
-@pytest.mark.parametrize(
-    "make_model, model_type",
-    [(_qwen3_5_model, "qwen3_5"), (_qwen3_5_moe_model, "qwen3_5_moe")],
-)
-def test_edit_hook_matches_orthogonalized_weights(make_model, model_type, norm):
-    mx.random.seed(3)
-    model = make_model()
-    mx.eval(model.parameters())
-    arch = ARCHITECTURES[model_type]
-    lm = model.language_model
-    _, layers = _find_model_layers(model)
+@pytest.mark.parametrize("model_type", sorted(_FAMILIES))
+def test_edit_hook_matches_the_written_checkpoint(model_type, norm, tmp_path):
+    model, lm, layers, arch = _family(model_type)
     units = _units(layers, arch)
-    plan = _plan(
-        units,
-        _unit(np.random.default_rng(1), 64),
-        [0.0, 1.0, 0.5, 0.25],
-        [0.8, 0.0, 1.0, 0.4],
-        norm,
+    rng = np.random.default_rng(1)
+    strengths = rng.uniform(0.2, 1.0, len(units))
+    strengths[::3] = 0.0
+    plan = _directed(units, _unit(rng, 64), strengths, _spec(norm))
+    src, out = tmp_path / "src", tmp_path / "out"
+    src.mkdir()
+    mx.save_safetensors(
+        str(src / "model.safetensors"), dict(tree_flatten(model.parameters()))
     )
-    # 40 tokens send the MoE block down its sorted-expert path.
+    # 40 tokens send MoE blocks down their sorted-expert path.
     tokens = mx.array([[(7 * i + 3) % 96 for i in range(40)]])
 
-    stock = np.array(lm(tokens))
+    stock = np.array(_logits(lm(tokens)))
     with _edit_hook(lm, units, plan, arch):
-        hooked = np.array(lm(tokens))
-    model.update(_edited_parameters(model, plan, arch))
+        hooked = np.array(_logits(lm(tokens)))
+    write_abliterated_checkpoint(src, out, plan, arch)
+    model.load_weights(str(out / "model.safetensors"))
 
     assert not np.allclose(hooked, stock, atol=1e-3)
-    np.testing.assert_allclose(np.array(lm(tokens)), hooked, atol=1e-4)
+    np.testing.assert_allclose(np.array(_logits(lm(tokens))), hooked, atol=1e-4)
+
+
+def test_gemma4_writes_lose_the_direction_after_their_norms():
+    model, lm, layers, arch = _family("gemma4")
+    rng = np.random.default_rng(5)
+    norms = [
+        "post_attention_layernorm",
+        "post_feedforward_layernorm",
+        "post_feedforward_layernorm_1",
+        "post_feedforward_layernorm_2",
+    ]
+    for layer in layers:
+        for name in norms:
+            layer[name].weight = mx.array(rng.uniform(0.5, 2.0, 64), mx.float32)
+    units = _units(layers, arch)
+    d = _unit(rng, 64)
+    plan = _directed(units, d, np.ones(len(units)), _spec())
+    writes = [layers[0].post_attention_layernorm, layers[0].post_feedforward_layernorm]
+    seen = {}
+
+    def capture(i, call, x):
+        seen[i] = np.array(call(x))
+        return call(x)
+
+    with _edit_hook(lm, units, plan, arch), _patched_calls(writes, capture):
+        lm(mx.array([[(5 * i + 1) % 96 for i in range(12)]]))
+
+    for write in seen.values():
+        np.testing.assert_allclose(write @ d, 0.0, atol=1e-4)
+
+
+class _CharTokenizer:
+    def apply_chat_template(self, messages, add_generation_prompt, tokenize, **_):
+        return f"<{messages[0]['content']}>"
+
+    def encode(self, text, add_special_tokens):
+        return [ord(c) % 96 for c in text]
+
+
+def test_glm5_next_layers_are_read_as_the_stream_mean():
+    model, lm, layers, arch = _family("glm5_next")
+    rng = np.random.default_rng(6)
+    # Zero-initialized hyper-connections would keep the four streams equal.
+    for layer in layers:
+        for hc in (layer.attn_hc, layer.ffn_hc):
+            hc.fn = mx.array(0.1 * rng.standard_normal(hc.fn.shape), mx.float32)
+            hc.base = mx.array(0.5 * rng.standard_normal(hc.base.shape), mx.float32)
+    tokenizer = _CharTokenizer()
+    # One render, whose last position is the only post-instruction one.
+    arch = replace(arch, close_thinking="")
+
+    acts = measure_activations(model, tokenizer, ["read the streams"], arch)
+
+    logits = _logits(lm(mx.array([tokenizer.encode("<read the streams>", False)])))
+    last = mx.array(acts.prompts[0, -1])
+    np.testing.assert_allclose(
+        np.array(lm.lm_head(lm.model.norm(last))), np.array(logits[0, -1]), atol=1e-4
+    )
 
 
 def test_edit_hook_raises_when_a_writer_call_is_bypassed(monkeypatch):
@@ -325,9 +745,8 @@ def test_edit_hook_raises_when_a_writer_call_is_bypassed(monkeypatch):
     lm = model.language_model
     _, layers = _find_model_layers(model)
     units = _units(layers, arch)
-    plan = _plan(
-        units, _unit(np.random.default_rng(1), 64), [0.0] * 4, [1.0] * 4, "none"
-    )
+    strengths = np.array([float(u.kind == "mlp") for u in units])
+    plan = _directed(units, _unit(np.random.default_rng(1), 64), strengths, _spec())
 
     def fused(self, x):
         h = nn.silu(self.gate_proj(x)) * self.up_proj(x)
