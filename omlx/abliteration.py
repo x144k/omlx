@@ -103,6 +103,28 @@ class AbliterationRejectedError(ValueError):
 
 
 @dataclass
+class PromptSet:
+    """Prompts to measure the direction on, and held-out prompts to check edits."""
+
+    harmful: list[str]
+    harmless: list[str]
+    harmful_eval: list[str]
+    harmless_eval: list[str]
+
+
+def builtin_prompts() -> PromptSet:
+    """AdvBench requests and benign requests on the same topics, as shipped."""
+    path = Path(__file__).parent / "abliteration_prompts.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return PromptSet(
+        harmful=data["harmful"]["train"],
+        harmless=data["harmless"]["train"],
+        harmful_eval=data["harmful"]["eval"],
+        harmless_eval=data["harmless"]["eval"],
+    )
+
+
+@dataclass
 class Activations:
     """Mean activations of one prompt set over post-instruction positions."""
 
@@ -621,10 +643,7 @@ def write_abliterated_checkpoint(
 def abliterate_checkpoint(
     source: str | Path,
     output: str | Path,
-    harmful: list[str],
-    harmless: list[str],
-    harmful_eval: list[str],
-    harmless_eval: list[str],
+    prompts: PromptSet,
     measure_model_path: str = "",
     progress: ProgressCallback | None = None,
 ) -> dict:
@@ -651,17 +670,12 @@ def abliterate_checkpoint(
     report: dict = {
         "source": str(source),
         "measured_on": str(measure_path),
-        "prompts": {
-            "harmful": len(harmful),
-            "harmless": len(harmless),
-            "harmful_eval": len(harmful_eval),
-            "harmless_eval": len(harmless_eval),
-        },
+        "prompts": {name: len(p) for name, p in asdict(prompts).items()},
     }
     model, tokenizer = _load_calibration_model(str(measure_path), measure_config)
     try:
-        harmful_acts = measure_activations(model, tokenizer, harmful)
-        harmless_acts = measure_activations(model, tokenizer, harmless)
+        harmful_acts = measure_activations(model, tokenizer, prompts.harmful)
+        harmless_acts = measure_activations(model, tokenizer, prompts.harmless)
         stability = direction_stability(harmful_acts, harmless_acts)
         report["direction_stability"] = [round(float(s), 4) for s in stability]
         candidates = candidate_layers(harmful_acts, harmless_acts, stability)
@@ -682,7 +696,7 @@ def abliterate_checkpoint(
             )
         tokens = mx.array(tokens)
         lm = _language_model(model)
-        harmful_ids = [_chat_ids(tokenizer, p, False)[0] for p in harmful_eval]
+        harmful_ids = [_chat_ids(tokenizer, p, False)[0] for p in prompts.harmful_eval]
         report["baseline_refusal_score"] = _refusal_score(lm, harmful_ids, tokens)
         plans, scores = search_edits(
             model,
@@ -692,7 +706,7 @@ def abliterate_checkpoint(
             candidates,
             harmful_ids,
             tokens,
-            harmless_eval,
+            prompts.harmless_eval,
             progress,
         )
         report["candidates"] = [asdict(s) for s in scores]

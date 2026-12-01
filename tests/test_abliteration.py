@@ -1,6 +1,9 @@
 """Tests for omlx.abliteration."""
 
 import json
+import tomllib
+from dataclasses import astuple
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -14,6 +17,7 @@ try:
         _edit_hook,
         _tail_logp,
         _truncated_kl,
+        builtin_prompts,
         is_writer_tensor,
         orthogonalize,
         write_abliterated_checkpoint,
@@ -126,6 +130,16 @@ def test_is_writer_tensor_selects_the_residual_writers():
         "model.visual.layers.0.mlp.down_proj.weight",
     ]
     assert [k for k in writers + others if is_writer_tensor(k)] == writers
+
+
+def test_builtin_prompts_ship_in_the_wheel_with_disjoint_splits():
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    package_data = tomllib.loads(pyproject.read_text())["tool"]["setuptools"]
+    assert "abliteration_prompts.json" in package_data["package-data"]["omlx"]
+
+    sets = astuple(builtin_prompts())
+    assert [len(s) for s in sets] == [416, 294, 104, 73]
+    assert len(set().union(*sets)) == sum(len(s) for s in sets)
 
 
 def test_writer_strengths_remove_the_requested_share_of_the_push():
