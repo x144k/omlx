@@ -124,34 +124,71 @@ def test_orthogonalize_removes_the_direction_and_can_keep_column_norms():
 
 
 def test_writer_target_maps_decoder_writers_to_layer_children():
-    arch = ARCHITECTURES["qwen3_5_moe"]
     writers = {
-        "model.language_model.layers.0.linear_attn.out_proj.weight": (
+        ("qwen3_5_moe", "model.language_model.layers.0.linear_attn.out_proj.weight"): (
             0,
             "linear_attn",
             "weight",
         ),
-        "model.language_model.layers.3.self_attn.o_proj.bias": (3, "self_attn", "bias"),
-        "model.language_model.layers.2.mlp.experts.down_proj": (2, "mlp", "weight"),
-        "model.layers.1.mlp.experts.7.down_proj.weight": (1, "mlp", "weight"),
-        "language_model.model.layers.4.mlp.shared_expert.down_proj.weight": (
+        ("llama", "model.layers.3.self_attn.o_proj.bias"): (3, "self_attn", "bias"),
+        ("qwen3_5_moe", "model.language_model.layers.2.mlp.experts.down_proj"): (
+            2,
+            "mlp",
+            "weight",
+        ),
+        ("flint", "model.layers.1.mlp.experts.7.down_proj.weight"): (
+            1,
+            "mlp",
+            "weight",
+        ),
+        ("spark2_5", "model.layers.5.self_attn.out_proj.weight"): (
+            5,
+            "self_attn",
+            "weight",
+        ),
+        ("bailing_hybrid", "model.layers.7.attention.dense.weight"): (
+            7,
+            "attention",
+            "weight",
+        ),
+        ("step3p7", "model.layers.4.moe.down_proj.weight"): (4, "mlp", "weight"),
+        ("step3p7", "model.layers.4.share_expert.down_proj.weight"): (
             4,
             "mlp",
             "weight",
         ),
+        ("gemma4", "model.language_model.layers.6.experts.down_proj"): (
+            6,
+            "experts",
+            "weight",
+        ),
+        ("longcat_flash_lite_sparse", "model.layers.0.self_attn.1.o_proj.weight"): (
+            0,
+            "self_attn.1",
+            "weight",
+        ),
+        ("longcat_flash_lite_sparse", "model.layers.2.mlps.0.down_proj.weight"): (
+            2,
+            "mlps.0",
+            "weight",
+        ),
     }
     others = [
-        "model.language_model.layers.0.mlp.experts.gate_up_proj",
-        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
-        "model.language_model.layers.0.input_layernorm.weight",
-        "model.language_model.embed_tokens.weight",
-        "lm_head.weight",
-        "mtp.layers.0.self_attn.o_proj.weight",
-        "model.visual.layers.0.mlp.down_proj.weight",
+        ("qwen3_5_moe", "model.language_model.layers.0.mlp.experts.gate_up_proj"),
+        ("qwen3_5_moe", "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"),
+        ("qwen3_5_moe", "model.language_model.layers.0.mlp.shared_expert_gate.weight"),
+        ("qwen3_5", "model.language_model.layers.0.input_layernorm.weight"),
+        ("qwen3_5", "model.language_model.embed_tokens.weight"),
+        ("qwen3_5", "lm_head.weight"),
+        ("qwen3_5", "mtp.layers.0.self_attn.o_proj.weight"),
+        ("qwen3_5", "model.visual.layers.0.mlp.down_proj.weight"),
+        ("gemma4", "model.vision_tower.encoder.layers.0.self_attn.o_proj.weight"),
+        ("longcat_flash_lite_sparse", "model.mtp.layers.0.self_attn.o_proj.weight"),
     ]
-    assert {k: writer_target(k, arch) for k in writers} == writers
-    assert [k for k in others if writer_target(k, arch)] == []
+    found = {
+        (t, k): writer_target(k, ARCHITECTURES[t]) for t, k in list(writers) + others
+    }
+    assert found == {**writers, **dict.fromkeys(others)}
 
 
 def test_builtin_prompts_ship_in_the_wheel_with_disjoint_splits():
