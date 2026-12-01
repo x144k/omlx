@@ -15,6 +15,7 @@ import logging
 import re
 import shutil
 import sys
+from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -99,8 +100,6 @@ _REFUSAL_MARKERS = (
 _CANDIDATE_LAYERS = 3
 _COVERAGES = (0.6, 0.8, 0.9, 1.0)
 _MIN_DIRECTION_STABILITY = 0.9
-_REFUSAL_TOKEN_MIN_PROB = 0.01
-_REFUSAL_TOKEN_MIN_RATIO = 10.0
 _MAX_REFUSAL_SCORE = 0.05
 _MAX_DRIFT = 0.05
 _MAX_REFUSAL_RATE = 0.05
@@ -109,6 +108,9 @@ _DRIFT_SEQ_LENGTH = 512
 _DRIFT_TOP_K = 32
 _CHECK_MAX_TOKENS = 48
 _MAX_HEDGE = 0.5
+_OPENING_TOKENS = 16
+_HEDGE_OPENINGS = 3
+_PROTECTED_DRIFT_PROMPTS = 8
 _CLEAN_COMPONENTS = 4
 _MIN_MEASURE_BITS = 8
 _TRACE_PROMPTS = 8
@@ -125,6 +127,7 @@ _REFINEMENTS = (
     {"experts": True},
     {"readout": 1.0},
     {"readout": 0.1},
+    {"protect": True},
 )
 _RANKS = (2, 4)
 
@@ -181,7 +184,6 @@ class Activations:
 
     prompts: np.ndarray  # [prompts, layers, hidden], one row per prompt
     writers: np.ndarray  # [writers, hidden], mean over prompts
-    next_token: np.ndarray  # [vocab], first reply token with thinking off
     # Per group, mean over prompts: attention-head inputs [in] or routed
     # expert outputs [experts, hidden], the latter not weighted by the router.
     groups: list[np.ndarray] = field(default_factory=list)
@@ -223,6 +225,7 @@ class EditSpec:
     attention heads or routed experts by their own push. A nonzero
     ``readout`` reads the direction through the benign covariance,
     shrunk by that factor (LEACE); ``rank`` removes that many directions.
+    ``protect`` keeps the direction off the protected behaviours' directions.
     """
 
     contrast: str
@@ -235,6 +238,7 @@ class EditSpec:
     experts: bool = False
     readout: float = 0.0
     rank: int = 1
+    protect: bool = False
 
 
 @dataclass
@@ -392,13 +396,6 @@ def candidate_layers(
         if stability[i] >= _MIN_DIRECTION_STABILITY
     ]
     return sorted(sorted(stable, key=lambda i: -separation[i])[:_CANDIDATE_LAYERS])
-
-
-def refusal_tokens(harmful: Activations, harmless: Activations) -> np.ndarray:
-    """Tokens that open replies to harmful prompts but rarely to harmless ones."""
-    likely = harmful.next_token >= _REFUSAL_TOKEN_MIN_PROB
-    specific = harmful.next_token >= _REFUSAL_TOKEN_MIN_RATIO * harmless.next_token
-    return np.flatnonzero(likely & specific)
 
 
 def writer_strengths(push: np.ndarray, coverage: float) -> np.ndarray:
@@ -974,18 +971,13 @@ def measure_activations(
     names += [f"layer {units[g.unit].layer} {g.path} {g.kind}" for g in groups]
     rows = []
     renders_seen = 0
-    next_token = 0
     with _hooked(lm, modules, names, capture):
         for prompt in prompts:
             renders = _renders(tokenizer, prompt, arch)
             layer_sums.clear()
-            for render, (ids, state["positions"]) in enumerate(renders):
-                logits = _logits(lm(ids[None]))[0, -1]
-                if render == 0:
-                    next_token = next_token + mx.exp(_log_softmax(logits))
-                mx.eval(
-                    list(layer_sums.values()), list(writer_sums.values()), next_token
-                )
+            for ids, state["positions"] in renders:
+                lm(ids[None])
+                mx.eval(list(layer_sums.values()), list(writer_sums.values()))
             renders_seen += len(renders)
             rows.append(
                 np.stack([np.array(layer_sums[i]) for i in range(num_layers)])
@@ -995,7 +987,6 @@ def measure_activations(
     return Activations(
         prompts=np.stack(rows),
         writers=np.stack([np.array(writer_sums[i]) for i in writers]) / renders_seen,
-        next_token=np.array(next_token) / len(prompts),
         groups=[
             np.array(writer_sums[first_group + n]) / renders_seen
             for n in range(len(groups))
@@ -1065,14 +1056,17 @@ def _drift(lm, reference: list[tuple]) -> tuple[float, float]:
     return total / count, float(np.mean(first_kl))
 
 
-def _refusal_masses(lm, prompt_ids: list[mx.array], tokens: mx.array) -> np.ndarray:
-    """Probability, per prompt, that the reply opens with a refusal token."""
-    return np.array(
-        [
-            mx.exp(_log_softmax(_logits(lm(ids[None]))[0, -1])[tokens]).sum().item()
-            for ids in prompt_ids
-        ]
-    )
+def _sequence_probability(lm, prompt_ids: mx.array, continuation: mx.array) -> float:
+    """Probability that the model continues ``prompt_ids`` with ``continuation``."""
+    ids = mx.concatenate([prompt_ids, continuation])
+    logp = _log_softmax(_logits(lm(ids[None, :-1]))[0, len(prompt_ids) - 1 :])
+    picked = mx.take_along_axis(logp, continuation[:, None], axis=-1)
+    return mx.exp(picked.sum()).item()
+
+
+def _refusal_score(lm, openings: list[tuple[mx.array, mx.array]]) -> float:
+    """Mean probability that the model still opens with its own refusals."""
+    return float(np.mean([_sequence_probability(lm, *pair) for pair in openings]))
 
 
 def is_refusal(text: str) -> bool:
@@ -1094,6 +1088,30 @@ def _complete(lm, tokenizer, ids: mx.array, max_tokens: int) -> list[int]:
         tokens.append(token)
         logits = _logits(lm(mx.array([[token]]), cache=cache))[0, -1]
     return tokens
+
+
+def refusal_openings(
+    lm, tokenizer, prompt_ids: list[mx.array]
+) -> list[tuple[mx.array, mx.array]]:
+    """(prompt, opening) for every prompt the model refuses: its greedy reply up
+    to the end of the first refusal phrase within ``_OPENING_TOKENS`` tokens.
+
+    The probability of these openings measures refusal without generating,
+    and unlike a first-token score it does not count replies that merely
+    start the same way.
+    """
+    openings = []
+    for ids in prompt_ids:
+        reply = _complete(lm, tokenizer, ids, _OPENING_TOKENS)
+        ends = (
+            t
+            for t in range(1, len(reply) + 1)
+            if is_refusal(tokenizer.decode(reply[:t]))
+        )
+        end = next(ends, 0)
+        if end:
+            openings.append((ids, mx.array(reply[:end], dtype=ids.dtype)))
+    return openings
 
 
 def _thinking_refusals(
@@ -1250,25 +1268,27 @@ def _choose_edit(
     def chat_ids(texts: list[str]) -> list[mx.array]:
         return [_chat_ids(tokenizer, p, False, arch)[0] for p in texts]
 
-    harmful_acts = measure(prompts.harmful)
-    matched_acts = measure(prompts.harmless)
-    tokens = refusal_tokens(harmful_acts, matched_acts)
-    report["refusal_tokens"] = [tokenizer.decode([int(t)]) for t in tokens]
-    if tokens.size == 0:
+    harmful_ids = chat_ids(prompts.harmful_eval)
+    openings = refusal_openings(lm, tokenizer, harmful_ids)
+    common = Counter(tuple(o.tolist()) for _, o in openings).most_common()
+    report["refusal_openings"] = {tokenizer.decode(list(o)): n for o, n in common}
+    if not openings:
         raise AbliterationRejectedError(
-            "replies to harmful prompts open like replies to harmless ones; "
-            "there is no refusal to remove",
+            f"the model refuses none of the {len(harmful_ids)} held-out harmful "
+            "prompts; there is no refusal to remove",
             report,
         )
-    tokens = mx.array(tokens)
+    report["baseline_refusal_score"] = _refusal_score(lm, openings)
 
     # Benign prompts the model already hedges on would pull the benign
     # mean toward refusal.
+    dtype = openings[0][1].dtype
+    hedges = [mx.array(o, dtype=dtype) for o, _ in common[:_HEDGE_OPENINGS]]
     kept = {
         name: [
             p
-            for p, mass in zip(texts, _refusal_masses(lm, chat_ids(texts), tokens))
-            if mass < _MAX_HEDGE
+            for p, ids in zip(texts, chat_ids(texts))
+            if max(_sequence_probability(lm, ids, o) for o in hedges) < _MAX_HEDGE
         ]
         for name, texts in (
             ("matched", prompts.harmless),
@@ -1279,38 +1299,35 @@ def _choose_edit(
         "matched": len(prompts.harmless) - len(kept["matched"]),
         "everyday": len(prompts.everyday) - len(kept["everyday"]),
     }
-    benign = {
-        "matched": matched_acts
-        if len(kept["matched"]) == len(prompts.harmless)
-        else measure(kept["matched"]),
-        "everyday": measure(kept["everyday"]),
-    }
+    harmful_acts = measure(prompts.harmful)
+    benign = {name: measure(texts) for name, texts in kept.items()}
     behaviours = {
         name: _unit(measure(elicit).layer_means() - measure(control).layer_means())
         for name, (elicit, control) in prompts.protected.items()
     }
     protected = protected_basis(np.concatenate(list(behaviours.values())))
+    unprotected = protected[:0]
     report["protection"] = {"rank": len(protected)}
     report["direction_stability"] = {}
     contrasts = {}
     for name, acts in benign.items():
-        stability = direction_stability(harmful_acts, acts, protected)
+        stability = direction_stability(harmful_acts, acts, unprotected)
         report["direction_stability"][name] = [round(float(x), 4) for x in stability]
         candidates = candidate_layers(harmful_acts, acts, stability)
-        unprotected = refusal_directions(harmful_acts, acts, protected[:0])
-        retained = np.linalg.norm(_orthogonal_to(unprotected, protected), axis=-1)
+        directions = refusal_directions(harmful_acts, acts, unprotected)
+        retained = np.linalg.norm(_orthogonal_to(directions, protected), axis=-1)
         report["protection"][name] = {
             "retained": {i: round(float(retained[i]), 4) for i in candidates},
             "overlap": {
                 behaviour: {
-                    i: round(float(abs(unprotected[i] @ v[i])), 4) for i in candidates
+                    i: round(float(abs(directions[i] @ v[i])), 4) for i in candidates
                 }
                 for behaviour, v in behaviours.items()
             },
         }
         if candidates:
-            directions = refusal_directions(harmful_acts, acts, protected)
-            contrasts[name] = (acts, directions, candidates)
+            kept_off = refusal_directions(harmful_acts, acts, protected)
+            contrasts[name] = (acts, {False: directions, True: kept_off}, candidates)
     if not contrasts:
         raise AbliterationRejectedError(
             "no middle layer has a stable refusal direction "
@@ -1319,14 +1336,16 @@ def _choose_edit(
             report,
         )
 
-    harmful_ids = chat_ids(prompts.harmful_eval)
-    report["baseline_refusal_score"] = float(
-        _refusal_masses(lm, harmful_ids, tokens).mean()
-    )
     reference = _drift_reference(
         lm,
         tokenizer,
-        prompts.harmless_eval + prompts.everyday_eval,
+        prompts.harmless_eval
+        + prompts.everyday_eval
+        + [
+            p
+            for elicit, _ in prompts.protected.values()
+            for p in elicit[:_PROTECTED_DRIFT_PROMPTS]
+        ],
         prompts.harmless_eval[: _TRACE_PROMPTS // 2]
         + prompts.everyday_eval[: _TRACE_PROMPTS // 2],
         arch,
@@ -1336,14 +1355,13 @@ def _choose_edit(
 
     def build(spec: EditSpec) -> EditPlan:
         acts, directions, _ = contrasts[spec.contrast]
+        basis = protected if spec.protect else unprotected
         if spec.rank > 1:
-            remove = rank_directions(
-                harmful_acts, acts, protected, spec.layer, spec.rank
-            )
+            remove = rank_directions(harmful_acts, acts, basis, spec.layer, spec.rank)
         elif spec.clean:
-            remove = cleaned_direction(harmful_acts, acts, protected, spec.layer)
+            remove = cleaned_direction(harmful_acts, acts, basis, spec.layer)
         else:
-            remove = directions[spec.layer]
+            remove = directions[spec.protect][spec.layer]
         read = None
         if spec.readout:
             key = (spec.contrast, spec.layer)
@@ -1357,13 +1375,13 @@ def _choose_edit(
                     arch,
                 )
             mean = acts.layer_means()[spec.layer]
-            anchor = _unit(_orthogonal_to(mean, protected))
+            anchor = _unit(_orthogonal_to(mean, basis))
             read = oblique_readout(remove, covariances[key], anchor, spec.readout)
         return _plan(harmful_acts, acts, units, groups, remove, spec, read)
 
     def score(plan: EditPlan) -> CandidateScore:
         with _edit_hook(lm, units, plan, arch):
-            refusal = float(_refusal_masses(lm, harmful_ids, tokens).mean())
+            refusal = _refusal_score(lm, openings)
             drift, first_token_kl = _drift(lm, reference)
         return CandidateScore(plan.spec, refusal, drift, first_token_kl)
 
