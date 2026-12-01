@@ -25,6 +25,7 @@ try:
         _logits,
         _patched_calls,
         _plan,
+        _sequence_probability,
         _tail_logp,
         _truncated_kl,
         _units,
@@ -630,7 +631,7 @@ def test_refusal_directions_avoid_protected_directions_and_the_harmless_mean():
 
     def activations(mean):
         layers = np.broadcast_to(mean, (2, 3, 6)).copy()
-        return Activations(layers, np.zeros((0, 6)), np.zeros(1))
+        return Activations(layers, np.zeros((0, 6)))
 
     harmless = activations(e[0] + e[4])
     harmful = activations(e[0] + e[1] + e[2] + 0.5 * e[3] + 2 * e[4])
@@ -647,10 +648,8 @@ def test_cleaned_direction_avoids_the_main_axes_of_benign_variation():
     e = np.eye(8, dtype=np.float32)
     spread = [e[3], 2 * e[4], 3 * e[5], 4 * e[6]]
     rows = np.stack([e[0] + sign * v for v in spread for sign in (1, -1)])
-    harmless = Activations(np.repeat(rows[:, None], 3, axis=1), np.zeros((0, 8)), 0)
-    harmful = Activations(
-        np.tile(e[0] + e[1] + e[3], (2, 3, 1)), np.zeros((0, 8)), np.zeros(1)
-    )
+    harmless = Activations(np.repeat(rows[:, None], 3, axis=1), np.zeros((0, 8)))
+    harmful = Activations(np.tile(e[0] + e[1] + e[3], (2, 3, 1)), np.zeros((0, 8)))
     none = np.zeros((0, 8), dtype=np.float32)
 
     plain = refusal_directions(harmful, harmless, none)[1]
@@ -662,9 +661,9 @@ def test_cleaned_direction_avoids_the_main_axes_of_benign_variation():
 
 def test_rank_directions_follow_the_spread_of_harmful_offsets():
     e = np.eye(6, dtype=np.float32)
-    harmless = Activations(np.tile(e[0], (2, 3, 1)), np.zeros((0, 6)), 0)
+    harmless = Activations(np.tile(e[0], (2, 3, 1)), np.zeros((0, 6)))
     rows = np.stack([e[0] + 2 * e[1] + e[2], e[0] + 2 * e[1] - e[2]])
-    harmful = Activations(np.repeat(rows[:, None], 3, axis=1), np.zeros((0, 6)), 0)
+    harmful = Activations(np.repeat(rows[:, None], 3, axis=1), np.zeros((0, 6)))
 
     found = rank_directions(harmful, harmless, e[3:4], 1, 2)
 
@@ -780,11 +779,10 @@ def test_plan_shares_writer_strength_among_heads_and_experts_by_push():
             offsets.append(np.where(np.arange(len(along)) < 16, along, 0.0))
         else:
             offsets.append(np.outer(np.arange(8) == 2, d))
-    harmful = Activations(np.zeros((2, 2, 64)), np.tile(d, (len(units), 1)), 0, offsets)
+    harmful = Activations(np.zeros((2, 2, 64)), np.tile(d, (len(units), 1)), offsets)
     harmless = Activations(
         np.zeros((2, 2, 64)),
         np.zeros((len(units), 64)),
-        0,
         [np.zeros_like(o) for o in offsets],
     )
     spec = replace(_spec(), heads=True, experts=True)
@@ -835,6 +833,19 @@ class _CharTokenizer:
 
     def encode(self, text, add_special_tokens):
         return [ord(c) % 96 for c in text]
+
+
+def test_sequence_probability_is_the_product_of_next_token_probabilities():
+    model, lm, layers, arch = _family("qwen3")
+    prompt, continuation = mx.array([3, 14, 15, 92]), mx.array([65, 35, 89])
+
+    found = _sequence_probability(lm, prompt, continuation)
+
+    expected = 1.0
+    for n, token in enumerate(continuation.tolist()):
+        ids = mx.concatenate([prompt, continuation[:n]])
+        expected *= mx.softmax(lm(ids[None])[0, -1].astype(mx.float32))[token].item()
+    assert found == pytest.approx(expected, rel=1e-4)
 
 
 def test_glm5_next_layers_are_read_as_the_stream_mean():
