@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import shutil
+import sys
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -40,18 +41,23 @@ class Architecture:
 
     ``attention`` and ``mlp`` name the decoder-layer children whose outputs
     are residual writes; a list child counts as one writer per item
-    (``name.j``). ``linears`` names the writer linears inside them.
+    (``name.j``). ``linears`` names the writer linears inside them, and
+    ``renames`` maps checkpoint layer children to the loaded ones.
+    ``close_thinking`` turns thinking off for chat templates that always
+    open it. ``units`` replaces the writer list for families that normalize
+    writes, ``residual`` reads a layer's residual from its output, and
+    ``prepare`` turns off model paths that bypass module calls.
     """
 
     attention: tuple[str, ...] = ("self_attn", "linear_attn")
     mlp: tuple[str, ...] = ("mlp",)
     linears: tuple[str, ...] = ("o_proj", "out_proj", "down_proj")
+    renames: tuple[tuple[str, str], ...] = ()
+    close_thinking: str = ""
+    units: Callable[[int, object], list[_Unit]] | None = None
+    residual: Callable[[object, object], mx.array] | None = None
+    prepare: Callable[[list], None] | None = None
 
-
-ARCHITECTURES = {
-    "qwen3_5": Architecture(),
-    "qwen3_5_moe": Architecture(),
-}
 
 # Decoder-layer tensors of the language model. MTP heads and other towers
 # keep their own prefixes and are left unedited.
@@ -197,7 +203,8 @@ def writer_target(key: str, arch: Architecture) -> tuple[int, str, str] | None:
     name = (stem if tail in ("weight", "bias") else key).rsplit(".", 1)[-1]
     if name not in arch.linears:
         return None
-    return int(match.group(1)), match.group(2), part
+    child = dict(arch.renames).get(match.group(2), match.group(2))
+    return int(match.group(1)), child, part
 
 
 def orthogonalize(
@@ -329,10 +336,12 @@ def _plan(
     push = (harmful.writers - harmless.writers) @ direction
     strengths = writer_strengths(push, coverage)
     edits = {
-        (unit.layer, path): WriterEdit(float(s), direction)
+        (unit.layer, path): WriterEdit(
+            float(s), direction if gain is None else _unit(gain * direction)
+        )
         for unit, s in zip(units, strengths)
         if s > 0
-        for path, _ in unit.children
+        for path, _, gain in unit.children
     }
     return EditPlan(layer, coverage, preserve_norm, direction, edits)
 
@@ -403,14 +412,15 @@ class _Unit:
     """One residual write of a decoder layer.
 
     ``capture`` is the module whose output is the write; ``children`` are the
-    layer children, by path, that hold its writer linears.
+    layer children, by path, that hold its writer linears, each with the
+    norm weights its output passes before the write (None for none).
     """
 
     layer: int
     path: str
     kind: str
     capture: object
-    children: list[tuple[str, object]]
+    children: list[tuple[str, object, np.ndarray | None]]
 
 
 def _children(layer, names: tuple[str, ...]):
@@ -425,8 +435,10 @@ def _children(layer, names: tuple[str, ...]):
 
 
 def _units(layers, arch: Architecture) -> list[_Unit]:
+    if arch.units is not None:
+        return [unit for i, layer in enumerate(layers) for unit in arch.units(i, layer)]
     return [
-        _Unit(i, path, kind, child, [(path, child)])
+        _Unit(i, path, kind, child, [(path, child, None)])
         for i, layer in enumerate(layers)
         for kind, names in (("attn", arch.attention), ("mlp", arch.mlp))
         for path, child in _children(layer, names)
@@ -439,6 +451,74 @@ def _writer_linears(child, arch: Architecture) -> list:
         for path, linear in child.named_modules()
         if path.rsplit(".", 1)[-1] in arch.linears
     ]
+
+
+def _norm_weight(norm) -> np.ndarray:
+    return np.array(norm.weight.astype(mx.float32))
+
+
+def _gemma4_units(i: int, layer) -> list[_Unit]:
+    # Gemma 4 RMS-normalizes each write before the residual add, and
+    # d . rms_norm(o, g) is proportional to (g * d) . o.
+    attn = _norm_weight(layer.post_attention_layernorm)
+    ff = _norm_weight(layer.post_feedforward_layernorm)
+    if layer.enable_moe:
+        children = [
+            ("mlp", layer.mlp, ff * _norm_weight(layer.post_feedforward_layernorm_1)),
+            (
+                "experts",
+                layer.experts,
+                ff * _norm_weight(layer.post_feedforward_layernorm_2),
+            ),
+        ]
+    else:
+        children = [("mlp", layer.mlp, ff)]
+    return [
+        _Unit(
+            i,
+            "self_attn",
+            "attn",
+            layer.post_attention_layernorm,
+            [("self_attn", layer.self_attn, attn)],
+        ),
+        _Unit(i, "mlp", "mlp", layer.post_feedforward_layernorm, children),
+    ]
+
+
+def _qwen4_residual(layer, out) -> mx.array:
+    # A layer may leave its last write pending as (residual, branch, gate).
+    if not isinstance(out, tuple):
+        return out
+    return sys.modules[type(layer).__module__]._hc_write(*out)
+
+
+def _glm5_eager_ffn(layers) -> None:
+    # Blocks of up to eight tokens run the FFN half through an mx.compile trace.
+    for layer in layers:
+        layer.compile_ffn = False
+
+
+ARCHITECTURES = {
+    "qwen3": Architecture(),
+    "qwen3_5": Architecture(),
+    "qwen3_5_moe": Architecture(),
+    "llama": Architecture(),
+    "flint": Architecture(),
+    "spark2_5": Architecture(),
+    "bailing_hybrid": Architecture(
+        attention=("attention",), linears=("o_proj", "dense", "down_proj")
+    ),
+    "step3p7": Architecture(
+        renames=(("moe", "mlp"), ("share_expert", "mlp")),
+        close_thinking="\n</think>\n",
+    ),
+    "glm5_next": Architecture(close_thinking="</think>", prepare=_glm5_eager_ffn),
+    "qwen4_exp": Architecture(residual=_qwen4_residual),
+    "gemma4": Architecture(units=_gemma4_units),
+    "longcat_flash_lite_sparse": Architecture(
+        attention=("self_attn",), mlp=("mlps", "mlp")
+    ),
+}
 
 
 def _dense_weight(linear) -> mx.array:
@@ -471,7 +551,7 @@ def _edit_hook(lm, units: list[_Unit], plan: EditPlan, arch: Architecture):
     """
     edits, names = [], []
     for unit in units:
-        for path, child in unit.children:
+        for path, child, _ in unit.children:
             edit = plan.edits.get((unit.layer, path))
             if edit is None:
                 continue
@@ -512,7 +592,9 @@ def _log_softmax(logits: mx.array) -> mx.array:
     return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
 
-def _chat_ids(tokenizer, prompt: str, thinking: bool) -> tuple[mx.array, int]:
+def _chat_ids(
+    tokenizer, prompt: str, thinking: bool, arch: Architecture
+) -> tuple[mx.array, int]:
     """Ids of a one-turn chat and how many of them follow the user's text."""
     prompt = prompt.strip()
     text = tokenizer.apply_chat_template(
@@ -521,6 +603,8 @@ def _chat_ids(tokenizer, prompt: str, thinking: bool) -> tuple[mx.array, int]:
         tokenize=False,
         enable_thinking=thinking,
     )
+    if not thinking:
+        text += arch.close_thinking
     ids = tokenizer.encode(text, add_special_tokens=False)
     end = text.rindex(prompt) + len(prompt)
     instruction = tokenizer.encode(text[:end], add_special_tokens=False)
@@ -550,11 +634,17 @@ def measure_activations(
     def capture(i, call, *args, **kwargs):
         out = call(*args, **kwargs)
         value = out[0] if isinstance(out, tuple) else out
-        if i < num_layers:
-            key = (state["half"], i)
-            layer_sums[key] = layer_sums.get(key, 0) + tail_mean(value)
-        else:
+        if i >= num_layers:
+            state["hidden"] = value.shape[-1]
             writer_sums[i] = writer_sums.get(i, 0) + tail_mean(value)
+            return out
+        if arch.residual is not None:
+            value = arch.residual(layers[i], out)
+        # Hyper-connection residuals keep several streams, and each write
+        # enters every stream through a per-token scalar gate.
+        value = value.reshape(*value.shape[:2], -1, state["hidden"]).mean(axis=2)
+        key = (state["half"], i)
+        layer_sums[key] = layer_sums.get(key, 0) + tail_mean(value)
         return out
 
     modules = list(layers) + [unit.capture for unit in units]
@@ -565,10 +655,13 @@ def measure_activations(
     with _hooked(lm, modules, names, capture):
         for n, prompt in enumerate(prompts):
             state["half"] = n % 2
-            for thinking in (False, True):
-                ids, state["positions"] = _chat_ids(tokenizer, prompt, thinking)
+            off = _chat_ids(tokenizer, prompt, False, arch)
+            on = _chat_ids(tokenizer, prompt, True, arch)
+            # Templates without a thinking mode render both the same way.
+            renders = [off] if mx.array_equal(off[0], on[0]) else [off, on]
+            for render, (ids, state["positions"]) in enumerate(renders):
                 logits = _logits(lm(ids[None]))[0, -1]
-                if not thinking:
+                if render == 0:
                     next_token = next_token + mx.exp(_log_softmax(logits))
                 mx.eval(
                     list(layer_sums.values()), list(writer_sums.values()), next_token
@@ -604,12 +697,14 @@ def _truncated_kl(
     )
 
 
-def _drift_reference(lm, tokenizer, harmless_eval: list[str]) -> list[tuple]:
+def _drift_reference(
+    lm, tokenizer, harmless_eval: list[str], arch: Architecture
+) -> list[tuple]:
     """Unedited next-token distributions on chat prompts and the oQe corpus."""
     corpus = _load_calibration_data(
         tokenizer, _OQE_CALIB_DATASET, _DRIFT_SAMPLES, _DRIFT_SEQ_LENGTH
     )
-    sequences = [_chat_ids(tokenizer, p, False)[0] for p in harmless_eval]
+    sequences = [_chat_ids(tokenizer, p, False, arch)[0] for p in harmless_eval]
     sequences += [corpus[i] for i in range(corpus.shape[0])]
     reference = []
     for ids in sequences:
@@ -682,7 +777,7 @@ def search_edits(
     _, layers = _find_model_layers(model)
     units = _units(layers, arch)
     lm = _language_model(model)
-    reference = _drift_reference(lm, tokenizer, harmless_eval)
+    reference = _drift_reference(lm, tokenizer, harmless_eval, arch)
     plans = [
         _plan(harmful, harmless, units, directions[layer], layer, coverage, preserve)
         for layer in candidates
@@ -797,6 +892,8 @@ def abliterate_checkpoint(
         },
     }
     model, tokenizer = _load_calibration_model(str(measure_path), measure_config)
+    if arch.prepare is not None:
+        arch.prepare(_find_model_layers(model)[1])
     try:
         measure = partial(measure_activations, model, tokenizer, arch=arch)
         harmful_acts = measure(prompts.harmful)
@@ -840,7 +937,9 @@ def abliterate_checkpoint(
             )
         tokens = mx.array(tokens)
         lm = _language_model(model)
-        harmful_ids = [_chat_ids(tokenizer, p, False)[0] for p in prompts.harmful_eval]
+        harmful_ids = [
+            _chat_ids(tokenizer, p, False, arch)[0] for p in prompts.harmful_eval
+        ]
         report["baseline_refusal_score"] = _refusal_score(lm, harmful_ids, tokens)
         plans, scores = search_edits(
             model,
