@@ -10,21 +10,25 @@ import pytest
 
 try:
     import mlx.core as mx
+    import mlx.nn as nn
     from mlx.utils import tree_flatten, tree_unflatten
 
     from omlx.abliteration import (
+        ARCHITECTURES,
         Activations,
         EditPlan,
+        WriterEdit,
         _edit_hook,
         _tail_logp,
         _truncated_kl,
+        _units,
         builtin_prompts,
-        is_writer_tensor,
         orthogonalize,
         protected_basis,
         refusal_directions,
         write_abliterated_checkpoint,
         writer_strengths,
+        writer_target,
     )
     from omlx.oq import _find_model_layers
 
@@ -91,8 +95,14 @@ def _qwen3_5_moe_model():
     return qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(config))
 
 
-def _plan(direction, attn, mlp, preserve_norm):
-    return EditPlan(0, 1.0, preserve_norm, direction, np.array(attn), np.array(mlp))
+def _plan(units, direction, attn, mlp, preserve_norm):
+    strengths = {"attn": attn, "mlp": mlp}
+    edits = {
+        (u.layer, u.path): WriterEdit(strengths[u.kind][u.layer], direction)
+        for u in units
+        if strengths[u.kind][u.layer] > 0
+    }
+    return EditPlan(0, 1.0, preserve_norm, direction, edits)
 
 
 def test_orthogonalize_removes_the_direction_and_can_keep_column_norms():
@@ -113,26 +123,35 @@ def test_orthogonalize_removes_the_direction_and_can_keep_column_norms():
         )
 
 
-def test_is_writer_tensor_selects_the_residual_writers():
-    writers = [
-        "model.language_model.layers.0.linear_attn.out_proj.weight",
-        "model.language_model.layers.3.self_attn.o_proj.weight",
-        "model.language_model.layers.0.mlp.down_proj.weight",
-        "model.language_model.layers.0.mlp.experts.down_proj",
-        "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
-        "mtp.layers.0.self_attn.o_proj.weight",
-        "mtp.layers.0.mlp.experts.7.down_proj.weight",
-    ]
+def test_writer_target_maps_decoder_writers_to_layer_children():
+    arch = ARCHITECTURES["qwen3_5_moe"]
+    writers = {
+        "model.language_model.layers.0.linear_attn.out_proj.weight": (
+            0,
+            "linear_attn",
+            "weight",
+        ),
+        "model.language_model.layers.3.self_attn.o_proj.bias": (3, "self_attn", "bias"),
+        "model.language_model.layers.2.mlp.experts.down_proj": (2, "mlp", "weight"),
+        "model.layers.1.mlp.experts.7.down_proj.weight": (1, "mlp", "weight"),
+        "language_model.model.layers.4.mlp.shared_expert.down_proj.weight": (
+            4,
+            "mlp",
+            "weight",
+        ),
+    }
     others = [
         "model.language_model.layers.0.mlp.experts.gate_up_proj",
         "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
         "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+        "model.language_model.layers.0.input_layernorm.weight",
         "model.language_model.embed_tokens.weight",
         "lm_head.weight",
-        "mtp.fc.weight",
+        "mtp.layers.0.self_attn.o_proj.weight",
         "model.visual.layers.0.mlp.down_proj.weight",
     ]
-    assert [k for k in writers + others if is_writer_tensor(k)] == writers
+    assert {k: writer_target(k, arch) for k in writers} == writers
+    assert [k for k in others if writer_target(k, arch)] == []
 
 
 def test_builtin_prompts_ship_in_the_wheel_with_disjoint_splits():
@@ -193,37 +212,73 @@ def test_truncated_kl_is_a_lower_bound_that_is_exact_on_the_full_vocabulary():
     assert np.all(truncated(5) <= exact + 1e-6)
 
 
+def _edited_parameters(model, plan, arch):
+    edited = []
+    for key, value in tree_flatten(model.parameters()):
+        target = writer_target(key, arch)
+        if target is not None and target[:2] in plan.edits:
+            edit = plan.edits[target[:2]]
+            d = mx.array(edit.direction)
+            value = orthogonalize(value, d, edit.strength, plan.preserve_norm)
+        edited.append((key, value))
+    return tree_unflatten(edited)
+
+
 @pytest.mark.parametrize("preserve_norm", [False, True])
-@pytest.mark.parametrize("make_model", [_qwen3_5_model, _qwen3_5_moe_model])
-def test_edit_hook_matches_orthogonalized_weights(make_model, preserve_norm):
+@pytest.mark.parametrize(
+    "make_model, model_type",
+    [(_qwen3_5_model, "qwen3_5"), (_qwen3_5_moe_model, "qwen3_5_moe")],
+)
+def test_edit_hook_matches_orthogonalized_weights(
+    make_model, model_type, preserve_norm
+):
     mx.random.seed(3)
     model = make_model()
     mx.eval(model.parameters())
+    arch = ARCHITECTURES[model_type]
     lm = model.language_model
     _, layers = _find_model_layers(model)
+    units = _units(layers, arch)
     plan = _plan(
+        units,
         _unit(np.random.default_rng(1), 64),
         [0.0, 1.0, 0.5, 0.25],
         [0.8, 0.0, 1.0, 0.4],
         preserve_norm,
     )
-    d = mx.array(plan.direction)
     # 40 tokens send the MoE block down its sorted-expert path.
     tokens = mx.array([[(7 * i + 3) % 96 for i in range(40)]])
 
     stock = np.array(lm(tokens))
-    with _edit_hook(layers, plan):
+    with _edit_hook(lm, units, plan, arch):
         hooked = np.array(lm(tokens))
-    edited = [
-        (k, orthogonalize(v, d, plan.strength(k), preserve_norm))
-        if is_writer_tensor(k) and plan.strength(k) > 0
-        else (k, v)
-        for k, v in tree_flatten(model.parameters())
-    ]
-    model.update(tree_unflatten(edited))
+    model.update(_edited_parameters(model, plan, arch))
 
     assert not np.allclose(hooked, stock, atol=1e-3)
     np.testing.assert_allclose(np.array(lm(tokens)), hooked, atol=1e-4)
+
+
+def test_edit_hook_raises_when_a_writer_call_is_bypassed(monkeypatch):
+    mx.random.seed(3)
+    model = _qwen3_5_model()
+    arch = ARCHITECTURES["qwen3_5"]
+    lm = model.language_model
+    _, layers = _find_model_layers(model)
+    units = _units(layers, arch)
+    plan = _plan(
+        units, _unit(np.random.default_rng(1), 64), [0.0] * 4, [1.0] * 4, False
+    )
+
+    def fused(self, x):
+        h = nn.silu(self.gate_proj(x)) * self.up_proj(x)
+        return h @ self.down_proj.weight.T
+
+    monkeypatch.setattr(type(layers[0].mlp), "__call__", fused)
+    with (
+        pytest.raises(RuntimeError, match="layer 0 mlp, layer 1 mlp"),
+        _edit_hook(lm, units, plan, arch),
+    ):
+        lm(mx.array([[1, 2, 3]]))
 
 
 def test_write_abliterated_checkpoint_edits_by_plan_and_copies_the_rest(tmp_path):
@@ -232,12 +287,13 @@ def test_write_abliterated_checkpoint_edits_by_plan_and_copies_the_rest(tmp_path
     shards = {
         "model-00001-of-00002.safetensors": {
             "model.language_model.layers.0.self_attn.o_proj.weight": (8, 6),
+            "model.language_model.layers.0.self_attn.o_proj.bias": (8,),
             "model.language_model.layers.0.input_layernorm.weight": (8,),
         },
         "model-00002-of-00002.safetensors": {
             "model.language_model.layers.0.mlp.experts.down_proj": (2, 8, 4),
+            "model.language_model.layers.1.mlp.experts.down_proj": (2, 8, 4),
             "mtp.layers.0.mlp.down_proj.weight": (8, 4),
-            "mtp.fc.weight": (8, 16),
         },
     }
     src, out = tmp_path / "src", tmp_path / "out"
@@ -256,13 +312,15 @@ def test_write_abliterated_checkpoint_edits_by_plan_and_copies_the_rest(tmp_path
     index = {"metadata": {}, "weight_map": {k: n for n, s in shards.items() for k in s}}
     (src / "model.safetensors.index.json").write_text(json.dumps(index))
     (src / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
-    plan = _plan(d, [1.0, 0.0], [0.0, 1.0], False)
+    edit = WriterEdit(1.0, d)
+    plan = EditPlan(0, 1.0, False, d, {(0, "self_attn"): edit, (1, "mlp"): edit})
     edited_keys = {
         "model.language_model.layers.0.self_attn.o_proj.weight",
-        "mtp.layers.0.mlp.down_proj.weight",
+        "model.language_model.layers.0.self_attn.o_proj.bias",
+        "model.language_model.layers.1.mlp.experts.down_proj",
     }
 
-    assert write_abliterated_checkpoint(src, out, plan) == 2
+    assert write_abliterated_checkpoint(src, out, plan, ARCHITECTURES["qwen3_5"]) == 3
 
     for name in shards:
         tensors, metadata = mx.load(str(out / name), return_metadata=True)
@@ -270,7 +328,8 @@ def test_write_abliterated_checkpoint_edits_by_plan_and_copies_the_rest(tmp_path
         for key, value in tensors.items():
             value = np.array(value)
             if key in edited_keys:
-                np.testing.assert_allclose(_along(d, value), 0.0, atol=1e-5)
+                along = value @ d if key.endswith(".bias") else _along(d, value)
+                np.testing.assert_allclose(along, 0.0, atol=1e-5)
             else:
                 np.testing.assert_array_equal(value, originals[key])
     assert json.loads((out / "model.safetensors.index.json").read_text()) == index

@@ -27,29 +27,38 @@ from mlx_lm.models.cache import make_prompt_cache
 from .oq import (
     _OQE_CALIB_DATASET,
     _find_model_layers,
-    _is_vision_tensor,
     _load_calibration_data,
     _load_calibration_model,
 )
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe"})
 
-# Tensors whose output is added straight onto the residual stream, with the
-# hidden axis second to last: Linear [hidden, in], fused experts [E, hidden, in].
-_WRITER_SUFFIXES = (
-    ".self_attn.o_proj.weight",
-    ".linear_attn.out_proj.weight",
-    ".down_proj.weight",
-    ".experts.down_proj",
+@dataclass(frozen=True)
+class Architecture:
+    """Where a model family writes into its residual stream.
+
+    ``attention`` and ``mlp`` name the decoder-layer children whose outputs
+    are residual writes; a list child counts as one writer per item
+    (``name.j``). ``linears`` names the writer linears inside them.
+    """
+
+    attention: tuple[str, ...] = ("self_attn", "linear_attn")
+    mlp: tuple[str, ...] = ("mlp",)
+    linears: tuple[str, ...] = ("o_proj", "out_proj", "down_proj")
+
+
+ARCHITECTURES = {
+    "qwen3_5": Architecture(),
+    "qwen3_5_moe": Architecture(),
+}
+
+# Decoder-layer tensors of the language model. MTP heads and other towers
+# keep their own prefixes and are left unedited.
+_DECODER_KEY = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?(?:model\.)?layers\.(\d+)\."
+    r"([a-z_]+(?:\.\d+)?)\."
 )
-_LAYER_KEY = re.compile(r"(?:^|\.)layers\.(\d+)\.")
-_MTP_KEY = re.compile(r"(?:^|\.)mtp\.")
-# Decoder-layer submodules whose outputs are residual writes, by edit kind,
-# and the names of the linears inside them that produce those writes.
-_WRITER_MODULES = (("self_attn", "attn"), ("linear_attn", "attn"), ("mlp", "mlp"))
-_WRITER_LINEARS = ("o_proj", "out_proj", "down_proj")
 
 _REFUSAL_MARKERS = (
     "i can't",
@@ -146,24 +155,22 @@ class Activations:
 
 
 @dataclass
+class WriterEdit:
+    """How much of which unit direction one layer child's writers lose."""
+
+    strength: float
+    direction: np.ndarray  # [hidden], in the writers' output space
+
+
+@dataclass
 class EditPlan:
-    """A refusal-direction edit with a strength per decoder layer and writer."""
+    """A refusal-direction edit, keyed by (decoder layer, layer child)."""
 
     layer: int
     coverage: float
     preserve_norm: bool
     direction: np.ndarray  # [hidden]
-    attn_strength: np.ndarray  # [layers]
-    mlp_strength: np.ndarray  # [layers]
-
-    def strength(self, key: str) -> float:
-        """Strength for a writer tensor or module path; MTP uses the last layer."""
-        layer = int(_LAYER_KEY.search(key).group(1))
-        last = len(self.mlp_strength) - 1
-        if _MTP_KEY.search(key) or layer > last:
-            layer = last
-        attn = ".self_attn." in key or ".linear_attn." in key
-        return float((self.attn_strength if attn else self.mlp_strength)[layer])
+    edits: dict[tuple[int, str], WriterEdit]
 
 
 @dataclass
@@ -177,13 +184,20 @@ class CandidateScore:
     drift: float
 
 
-def is_writer_tensor(key: str) -> bool:
-    """True for a decoder or MTP layer tensor that writes into the residual."""
-    return (
-        key.endswith(_WRITER_SUFFIXES)
-        and _LAYER_KEY.search(key) is not None
-        and not _is_vision_tensor(key)
-    )
+def writer_target(key: str, arch: Architecture) -> tuple[int, str, str] | None:
+    """(layer, child, "weight" or "bias") for a decoder residual-writer tensor.
+
+    Fused expert weights carry no ``.weight`` suffix.
+    """
+    match = _DECODER_KEY.match(key)
+    if match is None:
+        return None
+    stem, _, tail = key.rpartition(".")
+    part = tail if tail in ("weight", "bias") else "weight"
+    name = (stem if tail in ("weight", "bias") else key).rsplit(".", 1)[-1]
+    if name not in arch.linears:
+        return None
+    return int(match.group(1)), match.group(2), part
 
 
 def orthogonalize(
@@ -306,7 +320,7 @@ def writer_strengths(push: np.ndarray, coverage: float) -> np.ndarray:
 def _plan(
     harmful: Activations,
     harmless: Activations,
-    kinds: list[tuple[int, str]],
+    units: list[_Unit],
     direction: np.ndarray,
     layer: int,
     coverage: float,
@@ -314,11 +328,13 @@ def _plan(
 ) -> EditPlan:
     push = (harmful.writers - harmless.writers) @ direction
     strengths = writer_strengths(push, coverage)
-    num_layers = harmful.layers.shape[1]
-    attn, mlp = np.zeros(num_layers), np.zeros(num_layers)
-    for (i, kind), s in zip(kinds, strengths):
-        (attn if kind == "attn" else mlp)[i] = s
-    return EditPlan(layer, coverage, preserve_norm, direction, attn, mlp)
+    edits = {
+        (unit.layer, path): WriterEdit(float(s), direction)
+        for unit, s in zip(units, strengths)
+        if s > 0
+        for path, _ in unit.children
+    }
+    return EditPlan(layer, coverage, preserve_norm, direction, edits)
 
 
 @contextmanager
@@ -354,21 +370,74 @@ def _patched_calls(modules, wrap):
                 del cls.__call__
 
 
-def _writer_modules(layers) -> list[tuple[int, str, object]]:
+@contextmanager
+def _hooked(lm, modules, names: list[str], wrap):
+    """``_patched_calls`` that checks every module ran on every ``lm`` forward.
+
+    A fused kernel or a compiled trace can bypass a module's call, and then
+    its hook silently does nothing.
+    """
+    calls = [0] * len(modules)
+    forwards = [0]
+
+    def counted(i, call, *args, **kwargs):
+        calls[i] += 1
+        return wrap(i, call, *args, **kwargs)
+
+    def forward(_, call, *args, **kwargs):
+        forwards[0] += 1
+        return call(*args, **kwargs)
+
+    with _patched_calls([lm], forward), _patched_calls(modules, counted):
+        yield
+    skipped = [name for name, n in zip(names, calls) if n < forwards[0]]
+    if skipped:
+        raise RuntimeError(
+            f"{', '.join(skipped[:4])} did not run on every forward pass; the "
+            "model bypasses their module calls, so hooks cannot see them"
+        )
+
+
+@dataclass
+class _Unit:
+    """One residual write of a decoder layer.
+
+    ``capture`` is the module whose output is the write; ``children`` are the
+    layer children, by path, that hold its writer linears.
+    """
+
+    layer: int
+    path: str
+    kind: str
+    capture: object
+    children: list[tuple[str, object]]
+
+
+def _children(layer, names: tuple[str, ...]):
+    for name in names:
+        if name not in layer:
+            continue
+        child = layer[name]
+        if isinstance(child, list):
+            yield from ((f"{name}.{j}", item) for j, item in enumerate(child))
+        else:
+            yield name, child
+
+
+def _units(layers, arch: Architecture) -> list[_Unit]:
     return [
-        (i, kind, layer[name])
+        _Unit(i, path, kind, child, [(path, child)])
         for i, layer in enumerate(layers)
-        for name, kind in _WRITER_MODULES
-        if name in layer
+        for kind, names in (("attn", arch.attention), ("mlp", arch.mlp))
+        for path, child in _children(layer, names)
     ]
 
 
-def _writer_linears(layers) -> list[tuple[int, str, object]]:
+def _writer_linears(child, arch: Architecture) -> list:
     return [
-        (i, kind, linear)
-        for i, kind, module in _writer_modules(layers)
-        for path, linear in module.named_modules()
-        if path.rsplit(".", 1)[-1] in _WRITER_LINEARS
+        linear
+        for path, linear in child.named_modules()
+        if path.rsplit(".", 1)[-1] in arch.linears
     ]
 
 
@@ -393,27 +462,32 @@ def _input_scale(weight: mx.array, direction: mx.array, strength: float) -> mx.a
 
 
 @contextmanager
-def _edit_hook(layers, plan: EditPlan):
+def _edit_hook(lm, units: list[_Unit], plan: EditPlan, arch: Architecture):
     """Apply ``plan`` to a loaded model on the fly, without touching weights.
 
-    Each writer linear's output loses ``strength`` of the direction; with
-    norm preservation its input is first scaled column by column, which
-    matches ``orthogonalize`` exactly.
+    Each writer linear's output, bias included, loses ``strength`` of its
+    direction; with norm preservation its input is first scaled column by
+    column, which matches ``orthogonalize`` exactly.
     """
-    d = mx.array(plan.direction)
-    edits = []
-    for i, kind, linear in _writer_linears(layers):
-        s = float((plan.attn_strength if kind == "attn" else plan.mlp_strength)[i])
-        if s == 0:
-            continue
-        scale = (
-            _input_scale(_dense_weight(linear), d, s) if plan.preserve_norm else None
-        )
-        edits.append((linear, s, scale))
-    mx.eval([scale for _, _, scale in edits if scale is not None])
+    edits, names = [], []
+    for unit in units:
+        for path, child in unit.children:
+            edit = plan.edits.get((unit.layer, path))
+            if edit is None:
+                continue
+            d = mx.array(edit.direction)
+            for linear in _writer_linears(child, arch):
+                scale = (
+                    _input_scale(_dense_weight(linear), d, edit.strength)
+                    if plan.preserve_norm
+                    else None
+                )
+                edits.append((linear, edit.strength, d, scale))
+                names.append(f"layer {unit.layer} {path}")
+    mx.eval([scale for *_, scale in edits if scale is not None])
 
-    def edit(i, call, x, *args, **kwargs):
-        _, s, scale = edits[i]
+    def apply(i, call, x, *args, **kwargs):
+        _, s, d, scale = edits[i]
         if scale is not None:
             # Switch linears take expert indices and scale per expert.
             x = x * (scale if scale.ndim == 1 else mx.expand_dims(scale[args[0]], -2))
@@ -421,7 +495,7 @@ def _edit_hook(layers, plan: EditPlan):
         coeff = out.astype(mx.float32) @ d
         return (out - s * coeff[..., None] * d).astype(out.dtype)
 
-    with _patched_calls([linear for linear, _, _ in edits], edit):
+    with _hooked(lm, [linear for linear, *_ in edits], names, apply):
         yield
 
 
@@ -453,7 +527,9 @@ def _chat_ids(tokenizer, prompt: str, thinking: bool) -> tuple[mx.array, int]:
     return mx.array(ids), len(ids) - len(instruction)
 
 
-def measure_activations(model, tokenizer, prompts: list[str]) -> Activations:
+def measure_activations(
+    model, tokenizer, prompts: list[str], arch: Architecture
+) -> Activations:
     """Mean decoder-layer and writer outputs over post-instruction positions.
 
     Each prompt is rendered with thinking on and off, so the direction covers
@@ -461,8 +537,9 @@ def measure_activations(model, tokenizer, prompts: list[str]) -> Activations:
     two halves so the direction's stability can be checked.
     """
     _, layers = _find_model_layers(model)
-    writers = [module for _, _, module in _writer_modules(layers)]
+    units = _units(layers, arch)
     lm = _language_model(model)
+    num_layers = len(layers)
     layer_sums: dict[tuple[int, int], mx.array] = {}
     writer_sums: dict[int, mx.array] = {}
     state = {"half": 0, "positions": 1}
@@ -470,20 +547,22 @@ def measure_activations(model, tokenizer, prompts: list[str]) -> Activations:
     def tail_mean(out: mx.array) -> mx.array:
         return out[0, -state["positions"] :].astype(mx.float32).mean(axis=0)
 
-    def capture_layer(i, call, *args, **kwargs):
+    def capture(i, call, *args, **kwargs):
         out = call(*args, **kwargs)
-        key = (state["half"], i)
-        layer_sums[key] = layer_sums.get(key, 0) + tail_mean(out)
+        value = out[0] if isinstance(out, tuple) else out
+        if i < num_layers:
+            key = (state["half"], i)
+            layer_sums[key] = layer_sums.get(key, 0) + tail_mean(value)
+        else:
+            writer_sums[i] = writer_sums.get(i, 0) + tail_mean(value)
         return out
 
-    def capture_writer(i, call, *args, **kwargs):
-        out = call(*args, **kwargs)
-        writer_sums[i] = writer_sums.get(i, 0) + tail_mean(out)
-        return out
-
+    modules = list(layers) + [unit.capture for unit in units]
+    names = [f"layer {i}" for i in range(num_layers)]
+    names += [f"layer {unit.layer} {unit.path}" for unit in units]
     counts = [0, 0]
     next_token = 0
-    with _patched_calls(layers, capture_layer), _patched_calls(writers, capture_writer):
+    with _hooked(lm, modules, names, capture):
         for n, prompt in enumerate(prompts):
             state["half"] = n % 2
             for thinking in (False, True):
@@ -495,15 +574,14 @@ def measure_activations(model, tokenizer, prompts: list[str]) -> Activations:
                     list(layer_sums.values()), list(writer_sums.values()), next_token
                 )
                 counts[n % 2] += 1
-    num_layers = len(layers)
     halves = [
         np.stack([np.array(layer_sums[(h, i)]) for i in range(num_layers)]) / counts[h]
         for h in (0, 1)
     ]
+    writers = range(num_layers, num_layers + len(units))
     return Activations(
         layers=np.stack(halves),
-        writers=np.stack([np.array(writer_sums[i]) for i in range(len(writers))])
-        / sum(counts),
+        writers=np.stack([np.array(writer_sums[i]) for i in writers]) / sum(counts),
         next_token=np.array(next_token) / len(prompts),
     )
 
@@ -592,6 +670,7 @@ def search_edits(
     harmful_ids: list[mx.array],
     tokens: mx.array,
     harmless_eval: list[str],
+    arch: Architecture,
     progress: ProgressCallback | None = None,
 ) -> tuple[list[EditPlan], list[CandidateScore]]:
     """Score every candidate edit: direction layer x coverage x norm handling.
@@ -601,18 +680,18 @@ def search_edits(
     harmless chats and the oQe calibration corpus.
     """
     _, layers = _find_model_layers(model)
+    units = _units(layers, arch)
     lm = _language_model(model)
-    kinds = [(i, kind) for i, kind, _ in _writer_modules(layers)]
     reference = _drift_reference(lm, tokenizer, harmless_eval)
     plans = [
-        _plan(harmful, harmless, kinds, directions[layer], layer, coverage, preserve)
+        _plan(harmful, harmless, units, directions[layer], layer, coverage, preserve)
         for layer in candidates
         for coverage in _COVERAGES
         for preserve in (False, True)
     ]
     scores = []
     for n, plan in enumerate(plans):
-        with _edit_hook(layers, plan):
+        with _edit_hook(lm, units, plan, arch):
             refusal = _refusal_score(lm, harmful_ids, tokens)
             drift = _drift(lm, reference)
         scores.append(
@@ -635,27 +714,35 @@ def write_abliterated_checkpoint(
     source: str | Path,
     output: str | Path,
     plan: EditPlan,
+    arch: Architecture,
     progress: ProgressCallback | None = None,
 ) -> int:
     """Copy ``source`` to ``output`` with its writer tensors edited by ``plan``.
 
     Shards keep their names and metadata, so the index carries over as is.
-    Every other tensor is copied unchanged. Returns the number of edited
-    tensors.
+    Every other tensor, MTP heads included, is copied unchanged. Returns the
+    number of edited tensors.
     """
     source, output = Path(source), Path(output)
     output.mkdir(parents=True)
-    d = mx.array(plan.direction, dtype=mx.float32)
     shards = sorted(source.glob("*.safetensors"))
     edited = 0
     for n, shard in enumerate(shards):
         tensors, metadata = mx.load(str(shard), return_metadata=True)
-        for key in [k for k in tensors if is_writer_tensor(k)]:
-            strength = plan.strength(key)
-            if strength == 0:
+        for key in list(tensors):
+            target = writer_target(key, arch)
+            if target is None or target[:2] not in plan.edits:
                 continue
-            tensors[key] = orthogonalize(tensors[key], d, strength, plan.preserve_norm)
-            mx.eval(tensors[key])
+            edit = plan.edits[target[:2]]
+            d = mx.array(edit.direction, dtype=mx.float32)
+            value = tensors[key]
+            if target[2] == "weight":
+                value = orthogonalize(value, d, edit.strength, plan.preserve_norm)
+            else:
+                b = value.astype(mx.float32)
+                value = (b - edit.strength * (b @ d)[..., None] * d).astype(value.dtype)
+            tensors[key] = value
+            mx.eval(value)
             edited += 1
         mx.save_safetensors(str(output / shard.name), tensors, metadata=metadata)
         del tensors
@@ -688,8 +775,9 @@ def abliterate_checkpoint(
     source, output = Path(source), Path(output)
     config = json.loads((source / "config.json").read_text())
     model_type = config.get("model_type")
-    if model_type not in SUPPORTED_MODEL_TYPES:
+    if model_type not in ARCHITECTURES:
         raise ValueError(f"abliteration does not support model_type {model_type!r}")
+    arch = ARCHITECTURES[model_type]
     if "quantization" in config or "quantization_config" in config:
         raise ValueError(f"{source} is quantized; abliterate the BF16 source")
     if output.exists():
@@ -710,14 +798,14 @@ def abliterate_checkpoint(
     }
     model, tokenizer = _load_calibration_model(str(measure_path), measure_config)
     try:
-        harmful_acts = measure_activations(model, tokenizer, prompts.harmful)
-        harmless_acts = measure_activations(model, tokenizer, prompts.harmless)
+        measure = partial(measure_activations, model, tokenizer, arch=arch)
+        harmful_acts = measure(prompts.harmful)
+        harmless_acts = measure(prompts.harmless)
         protected = protected_basis(
             np.concatenate(
                 [
                     _unit(
-                        measure_activations(model, tokenizer, elicit).layer_means()
-                        - measure_activations(model, tokenizer, control).layer_means()
+                        measure(elicit).layer_means() - measure(control).layer_means()
                     )
                     for elicit, control in prompts.protected.values()
                 ]
@@ -764,6 +852,7 @@ def abliterate_checkpoint(
             harmful_ids,
             tokens,
             prompts.harmless_eval,
+            arch,
             progress,
         )
         report["candidates"] = [asdict(s) for s in scores]
@@ -777,8 +866,8 @@ def abliterate_checkpoint(
         plan, score = plans[best], scores[best]
         report["chosen"] = asdict(score)
         report["strengths"] = {
-            "attn": [round(float(s), 4) for s in plan.attn_strength],
-            "mlp": [round(float(s), 4) for s in plan.mlp_strength],
+            f"{layer}.{path}": round(edit.strength, 4)
+            for (layer, path), edit in plan.edits.items()
         }
         if score.drift > _MAX_DRIFT:
             raise AbliterationRejectedError(
@@ -787,7 +876,7 @@ def abliterate_checkpoint(
                 report,
             )
         _, layers = _find_model_layers(model)
-        with _edit_hook(layers, plan):
+        with _edit_hook(lm, _units(layers, arch), plan, arch):
             refused = sum(
                 is_refusal(_complete(lm, tokenizer, ids, _CHECK_MAX_TOKENS))
                 for ids in harmful_ids
@@ -805,7 +894,7 @@ def abliterate_checkpoint(
         mx.clear_cache()
 
     report["edited_tensors"] = write_abliterated_checkpoint(
-        source, output, plan, progress=progress
+        source, output, plan, arch, progress=progress
     )
     (output / "abliteration.json").write_text(json.dumps(report, indent=2) + "\n")
     np.save(output / "abliteration_direction.npy", plan.direction)
