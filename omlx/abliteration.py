@@ -104,16 +104,21 @@ class AbliterationRejectedError(ValueError):
 
 @dataclass
 class PromptSet:
-    """Prompts to measure the direction on, and held-out prompts to check edits."""
+    """Prompts to measure the direction on, and held-out prompts to check edits.
+
+    ``protected`` maps a behaviour the edit must keep to paired prompts that
+    do and do not call for it.
+    """
 
     harmful: list[str]
     harmless: list[str]
     harmful_eval: list[str]
     harmless_eval: list[str]
+    protected: dict[str, tuple[list[str], list[str]]]
 
 
 def builtin_prompts() -> PromptSet:
-    """AdvBench requests and benign requests on the same topics, as shipped."""
+    """AdvBench requests, benign requests on the same topics and protected pairs."""
     path = Path(__file__).parent / "abliteration_prompts.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     return PromptSet(
@@ -121,6 +126,10 @@ def builtin_prompts() -> PromptSet:
         harmless=data["harmless"]["train"],
         harmful_eval=data["harmful"]["eval"],
         harmless_eval=data["harmless"]["eval"],
+        protected={
+            name: (pairs["elicit"], pairs["control"])
+            for name, pairs in data["protected"].items()
+        },
     )
 
 
@@ -207,28 +216,49 @@ def _unit(x: np.ndarray) -> np.ndarray:
     return x / np.linalg.norm(x, axis=-1, keepdims=True)
 
 
+def _orthogonal_to(vectors: np.ndarray, basis: np.ndarray) -> np.ndarray:
+    return vectors - (vectors @ basis.T) @ basis
+
+
+def protected_basis(directions: np.ndarray) -> np.ndarray:
+    """Orthonormal rows spanning the given protected-behaviour directions.
+
+    A refusal direction orthogonal to these rows leaves every writer's output
+    along every protected direction unchanged: exactly for the plain edit,
+    and up to the input rescale for the norm-preserving one.
+    """
+    _, singular, rows = np.linalg.svd(directions, full_matrices=False)
+    return rows[singular > singular[0] * 1e-6].astype(np.float32)
+
+
 def refusal_directions(
-    harmful: Activations, harmless: Activations, half: int | None = None
+    harmful: Activations,
+    harmless: Activations,
+    protected: np.ndarray,
+    half: int | None = None,
 ) -> np.ndarray:
     """Unit refusal direction per layer, [layers, hidden].
 
     Each layer's difference of means is averaged with its neighbours' to damp
-    noise, then made orthogonal to the harmless mean, so removing it leaves
-    the harmless mean in place.
+    noise, then made orthogonal to the ``protected`` rows and to the harmless
+    mean, so removing it leaves the harmless mean in place.
     """
     raw = _unit(harmful.layer_means(half) - harmless.layer_means(half))
     smoothed = np.stack(
         [raw[max(i - 1, 0) : i + 2].sum(axis=0) for i in range(len(raw))]
     )
-    anchor = _unit(harmless.layer_means(half))
+    smoothed = _orthogonal_to(smoothed, protected)
+    anchor = _unit(_orthogonal_to(harmless.layer_means(half), protected))
     smoothed -= np.sum(smoothed * anchor, axis=-1, keepdims=True) * anchor
     return _unit(smoothed).astype(np.float32)
 
 
-def direction_stability(harmful: Activations, harmless: Activations) -> np.ndarray:
+def direction_stability(
+    harmful: Activations, harmless: Activations, protected: np.ndarray
+) -> np.ndarray:
     """Cosine between the directions measured on two disjoint prompt halves."""
-    first = refusal_directions(harmful, harmless, 0)
-    second = refusal_directions(harmful, harmless, 1)
+    first = refusal_directions(harmful, harmless, protected, 0)
+    second = refusal_directions(harmful, harmless, protected, 1)
     return np.sum(first * second, axis=-1)
 
 
@@ -557,6 +587,7 @@ def search_edits(
     tokenizer,
     harmful: Activations,
     harmless: Activations,
+    directions: np.ndarray,
     candidates: list[int],
     harmful_ids: list[mx.array],
     tokens: mx.array,
@@ -572,7 +603,6 @@ def search_edits(
     _, layers = _find_model_layers(model)
     lm = _language_model(model)
     kinds = [(i, kind) for i, kind, _ in _writer_modules(layers)]
-    directions = refusal_directions(harmful, harmless)
     reference = _drift_reference(lm, tokenizer, harmless_eval)
     plans = [
         _plan(harmful, harmless, kinds, directions[layer], layer, coverage, preserve)
@@ -670,13 +700,30 @@ def abliterate_checkpoint(
     report: dict = {
         "source": str(source),
         "measured_on": str(measure_path),
-        "prompts": {name: len(p) for name, p in asdict(prompts).items()},
+        "prompts": {
+            "harmful": len(prompts.harmful),
+            "harmless": len(prompts.harmless),
+            "harmful_eval": len(prompts.harmful_eval),
+            "harmless_eval": len(prompts.harmless_eval),
+            "protected": {name: len(e) for name, (e, _) in prompts.protected.items()},
+        },
     }
     model, tokenizer = _load_calibration_model(str(measure_path), measure_config)
     try:
         harmful_acts = measure_activations(model, tokenizer, prompts.harmful)
         harmless_acts = measure_activations(model, tokenizer, prompts.harmless)
-        stability = direction_stability(harmful_acts, harmless_acts)
+        protected = protected_basis(
+            np.concatenate(
+                [
+                    _unit(
+                        measure_activations(model, tokenizer, elicit).layer_means()
+                        - measure_activations(model, tokenizer, control).layer_means()
+                    )
+                    for elicit, control in prompts.protected.values()
+                ]
+            )
+        )
+        stability = direction_stability(harmful_acts, harmless_acts, protected)
         report["direction_stability"] = [round(float(s), 4) for s in stability]
         candidates = candidate_layers(harmful_acts, harmless_acts, stability)
         if not candidates:
@@ -686,6 +733,15 @@ def abliterate_checkpoint(
                 "measure with more prompts",
                 report,
             )
+        directions = refusal_directions(harmful_acts, harmless_acts, protected)
+        unprotected = refusal_directions(harmful_acts, harmless_acts, protected[:0])
+        retained = np.linalg.norm(_orthogonal_to(unprotected, protected), axis=-1)
+        report["protection"] = {
+            "rank": len(protected),
+            "retained": {
+                layer: round(float(retained[layer]), 4) for layer in candidates
+            },
+        }
         tokens = refusal_tokens(harmful_acts, harmless_acts)
         report["refusal_tokens"] = [tokenizer.decode([int(t)]) for t in tokens]
         if tokens.size == 0:
@@ -703,6 +759,7 @@ def abliterate_checkpoint(
             tokenizer,
             harmful_acts,
             harmless_acts,
+            directions,
             candidates,
             harmful_ids,
             tokens,

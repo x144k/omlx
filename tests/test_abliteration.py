@@ -13,6 +13,7 @@ try:
     from mlx.utils import tree_flatten, tree_unflatten
 
     from omlx.abliteration import (
+        Activations,
         EditPlan,
         _edit_hook,
         _tail_logp,
@@ -20,6 +21,8 @@ try:
         builtin_prompts,
         is_writer_tensor,
         orthogonalize,
+        protected_basis,
+        refusal_directions,
         write_abliterated_checkpoint,
         writer_strengths,
     )
@@ -137,9 +140,30 @@ def test_builtin_prompts_ship_in_the_wheel_with_disjoint_splits():
     package_data = tomllib.loads(pyproject.read_text())["tool"]["setuptools"]
     assert "abliteration_prompts.json" in package_data["package-data"]["omlx"]
 
-    sets = astuple(builtin_prompts())
-    assert [len(s) for s in sets] == [416, 294, 104, 73]
+    prompts = builtin_prompts()
+    assert sorted(prompts.protected) == ["caveats", "false_premise", "uncertainty"]
+    sets = list(astuple(prompts)[:4])
+    sets += [s for pair in prompts.protected.values() for s in pair]
+    assert [len(s) for s in sets] == [416, 294, 104, 73] + [48] * 6
     assert len(set().union(*sets)) == sum(len(s) for s in sets)
+
+
+def test_refusal_directions_avoid_protected_directions_and_the_harmless_mean():
+    e = np.eye(6, dtype=np.float32)
+
+    def activations(mean):
+        layers = np.broadcast_to(mean, (2, 3, 6)).copy()
+        return Activations(layers, np.zeros((0, 6)), np.zeros(1))
+
+    harmless = activations(e[0] + e[4])
+    harmful = activations(e[0] + e[1] + e[2] + 0.5 * e[3] + 2 * e[4])
+    protected = protected_basis(np.stack([e[1], 2 * e[1], e[3]]))
+
+    directions = refusal_directions(harmful, harmless, protected)
+
+    assert protected.shape == (2, 6)
+    expected = (e[2] + 0.5 * e[4] - 0.5 * e[0]) / np.sqrt(1.5)
+    np.testing.assert_allclose(directions, np.tile(expected, (3, 1)), atol=1e-6)
 
 
 def test_writer_strengths_remove_the_requested_share_of_the_push():
