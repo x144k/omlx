@@ -17,12 +17,14 @@ try:
         ARCHITECTURES,
         Activations,
         EditPlan,
+        EditSpec,
         WriterEdit,
         _edit_hook,
         _tail_logp,
         _truncated_kl,
         _units,
         builtin_prompts,
+        cleaned_direction,
         orthogonalize,
         protected_basis,
         refusal_directions,
@@ -95,31 +97,37 @@ def _qwen3_5_moe_model():
     return qwen3_5_moe.Model(qwen3_5_moe.ModelArgs.from_dict(config))
 
 
-def _plan(units, direction, attn, mlp, preserve_norm):
-    strengths = {"attn": attn, "mlp": mlp}
+def _plan(units, direction, attn, mlp, norm):
+    per_kind = {"attn": attn, "mlp": mlp}
+    strengths = np.array([per_kind[u.kind][u.layer] for u in units])
     edits = {
-        (u.layer, u.path): WriterEdit(strengths[u.kind][u.layer], direction)
-        for u in units
-        if strengths[u.kind][u.layer] > 0
+        (u.layer, u.path): WriterEdit(s, direction)
+        for u, s in zip(units, strengths)
+        if s > 0
     }
-    return EditPlan(0, 1.0, preserve_norm, direction, edits)
+    return EditPlan(EditSpec("matched", 0, 1.0, norm), direction, strengths, edits)
 
 
-def test_orthogonalize_removes_the_direction_and_can_keep_column_norms():
+def test_orthogonalize_removes_the_direction_and_can_keep_norms():
     rng = np.random.default_rng(0)
     d = _unit(rng, 8)
     other = rng.standard_normal(8).astype(np.float32)
     other -= (other @ d) * d
     for shape in [(8, 5), (3, 8, 5)]:
         w = rng.standard_normal(shape).astype(np.float32)
-        plain = np.array(orthogonalize(mx.array(w), mx.array(d), 0.75, False))
+        plain = np.array(orthogonalize(mx.array(w), mx.array(d), 0.75, "none"))
         np.testing.assert_allclose(_along(d, plain), 0.25 * _along(d, w), atol=1e-5)
         np.testing.assert_allclose(_along(other, plain), _along(other, w), atol=1e-5)
 
-        kept = np.array(orthogonalize(mx.array(w), mx.array(d), 1.0, True))
-        np.testing.assert_allclose(_along(d, kept), 0.0, atol=1e-5)
+        columns = np.array(orthogonalize(mx.array(w), mx.array(d), 1.0, "columns"))
+        np.testing.assert_allclose(_along(d, columns), 0.0, atol=1e-5)
         np.testing.assert_allclose(
-            np.linalg.norm(kept, axis=-2), np.linalg.norm(w, axis=-2), rtol=1e-5
+            np.linalg.norm(columns, axis=-2), np.linalg.norm(w, axis=-2), rtol=1e-5
+        )
+
+        rows = np.array(orthogonalize(mx.array(w), mx.array(d), 1.0, "rows"))
+        np.testing.assert_allclose(
+            np.linalg.norm(rows, axis=-1), np.linalg.norm(w, axis=-1), rtol=1e-5
         )
 
 
@@ -198,9 +206,9 @@ def test_builtin_prompts_ship_in_the_wheel_with_disjoint_splits():
 
     prompts = builtin_prompts()
     assert sorted(prompts.protected) == ["caveats", "false_premise", "uncertainty"]
-    sets = list(astuple(prompts)[:4])
+    sets = list(astuple(prompts)[:6])
     sets += [s for pair in prompts.protected.values() for s in pair]
-    assert [len(s) for s in sets] == [416, 294, 104, 73] + [48] * 6
+    assert [len(s) for s in sets] == [416, 294, 160, 104, 73, 40] + [48] * 6
     assert len(set().union(*sets)) == sum(len(s) for s in sets)
 
 
@@ -220,6 +228,23 @@ def test_refusal_directions_avoid_protected_directions_and_the_harmless_mean():
     assert protected.shape == (2, 6)
     expected = (e[2] + 0.5 * e[4] - 0.5 * e[0]) / np.sqrt(1.5)
     np.testing.assert_allclose(directions, np.tile(expected, (3, 1)), atol=1e-6)
+
+
+def test_cleaned_direction_avoids_the_main_axes_of_benign_variation():
+    e = np.eye(8, dtype=np.float32)
+    spread = [e[3], 2 * e[4], 3 * e[5], 4 * e[6]]
+    rows = np.stack([e[0] + sign * v for v in spread for sign in (1, -1)])
+    harmless = Activations(np.repeat(rows[:, None], 3, axis=1), np.zeros((0, 8)), 0)
+    harmful = Activations(
+        np.tile(e[0] + e[1] + e[3], (2, 3, 1)), np.zeros((0, 8)), np.zeros(1)
+    )
+    none = np.zeros((0, 8), dtype=np.float32)
+
+    plain = refusal_directions(harmful, harmless, none)[1]
+    cleaned = cleaned_direction(harmful, harmless, none, 1)
+
+    np.testing.assert_allclose(plain, (e[1] + e[3]) / np.sqrt(2), atol=1e-6)
+    np.testing.assert_allclose(cleaned, e[1], atol=1e-6)
 
 
 def test_writer_strengths_remove_the_requested_share_of_the_push():
@@ -256,19 +281,17 @@ def _edited_parameters(model, plan, arch):
         if target is not None and target[:2] in plan.edits:
             edit = plan.edits[target[:2]]
             d = mx.array(edit.direction)
-            value = orthogonalize(value, d, edit.strength, plan.preserve_norm)
+            value = orthogonalize(value, d, edit.strength, plan.spec.norm)
         edited.append((key, value))
     return tree_unflatten(edited)
 
 
-@pytest.mark.parametrize("preserve_norm", [False, True])
+@pytest.mark.parametrize("norm", ["none", "columns", "rows"])
 @pytest.mark.parametrize(
     "make_model, model_type",
     [(_qwen3_5_model, "qwen3_5"), (_qwen3_5_moe_model, "qwen3_5_moe")],
 )
-def test_edit_hook_matches_orthogonalized_weights(
-    make_model, model_type, preserve_norm
-):
+def test_edit_hook_matches_orthogonalized_weights(make_model, model_type, norm):
     mx.random.seed(3)
     model = make_model()
     mx.eval(model.parameters())
@@ -281,7 +304,7 @@ def test_edit_hook_matches_orthogonalized_weights(
         _unit(np.random.default_rng(1), 64),
         [0.0, 1.0, 0.5, 0.25],
         [0.8, 0.0, 1.0, 0.4],
-        preserve_norm,
+        norm,
     )
     # 40 tokens send the MoE block down its sorted-expert path.
     tokens = mx.array([[(7 * i + 3) % 96 for i in range(40)]])
@@ -303,7 +326,7 @@ def test_edit_hook_raises_when_a_writer_call_is_bypassed(monkeypatch):
     _, layers = _find_model_layers(model)
     units = _units(layers, arch)
     plan = _plan(
-        units, _unit(np.random.default_rng(1), 64), [0.0] * 4, [1.0] * 4, False
+        units, _unit(np.random.default_rng(1), 64), [0.0] * 4, [1.0] * 4, "none"
     )
 
     def fused(self, x):
@@ -350,7 +373,8 @@ def test_write_abliterated_checkpoint_edits_by_plan_and_copies_the_rest(tmp_path
     (src / "model.safetensors.index.json").write_text(json.dumps(index))
     (src / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
     edit = WriterEdit(1.0, d)
-    plan = EditPlan(0, 1.0, False, d, {(0, "self_attn"): edit, (1, "mlp"): edit})
+    edits = {(0, "self_attn"): edit, (1, "mlp"): edit}
+    plan = EditPlan(EditSpec("matched", 0, 1.0), d, np.ones(2), edits)
     edited_keys = {
         "model.language_model.layers.0.self_attn.o_proj.weight",
         "model.language_model.layers.0.self_attn.o_proj.bias",
