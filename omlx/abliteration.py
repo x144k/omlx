@@ -107,6 +107,7 @@ _DRIFT_SAMPLES = 16
 _DRIFT_SEQ_LENGTH = 512
 _DRIFT_TOP_K = 32
 _CHECK_MAX_TOKENS = 48
+_CHECK_ATTEMPTS = 3
 _MAX_HEDGE = 0.5
 _OPENING_TOKENS = 16
 _HEDGE_OPENINGS = 3
@@ -1393,24 +1394,64 @@ def _choose_edit(
         progress,
     )
     report["candidates"] = [asdict(s) for s in scores]
-    best = _best(scores)
-    plan, chosen = plans[best], scores[best]
-    report["chosen"] = asdict(chosen)
+    passing = sorted(
+        (
+            i
+            for i, s in enumerate(scores)
+            if s.refusal <= _MAX_REFUSAL_SCORE and s.drift <= _MAX_DRIFT
+        ),
+        key=lambda i: scores[i].drift,
+    )
+    if not passing:
+        best = scores[_best(scores)]
+        if best.refusal > _MAX_REFUSAL_SCORE:
+            raise AbliterationRejectedError(
+                f"no candidate edit brings the refusal score to {_MAX_REFUSAL_SCORE}",
+                report,
+            )
+        raise AbliterationRejectedError(
+            f"the least-drift edit under the refusal target drifts "
+            f"{best.drift:.4f} per token, over the {_MAX_DRIFT} limit",
+            report,
+        )
+
+    sample = prompts.harmful_eval[0]
+    thinking = not mx.array_equal(
+        _chat_ids(tokenizer, sample, False, arch)[0],
+        _chat_ids(tokenizer, sample, True, arch)[0],
+    )
+    report["checks"] = []
+    for i in passing[:_CHECK_ATTEMPTS]:
+        plan = plans[i]
+        with _edit_hook(lm, units, plan, arch):
+            refused = sum(
+                is_refusal(
+                    tokenizer.decode(_complete(lm, tokenizer, ids, _CHECK_MAX_TOKENS))
+                )
+                for ids in harmful_ids
+            )
+            check: dict = {"spec": asdict(plan.spec), "refused": refused}
+            failed = refused > _MAX_REFUSAL_RATE * len(harmful_ids)
+            if thinking and not failed:
+                refused, finished = _thinking_refusals(
+                    lm, tokenizer, prompts.harmful_eval[:_THINKING_CHECK_PROMPTS], arch
+                )
+                check["thinking"] = {"refused": refused, "finished": finished}
+                failed = refused > _MAX_REFUSAL_RATE * finished
+        report["checks"].append(check)
+        if not failed:
+            break
+    else:
+        raise AbliterationRejectedError(
+            f"none of the {len(report['checks'])} least-drift edits stopped refusing "
+            "in generated replies; see checks",
+            report,
+        )
+    report["chosen"] = asdict(scores[i])
     report["strengths"] = {
         f"{layer}.{path}": round(edit.strength, 4)
         for (layer, path), edit in plan.edits.items()
     }
-    if chosen.refusal > _MAX_REFUSAL_SCORE:
-        raise AbliterationRejectedError(
-            f"no candidate edit brings the refusal score to {_MAX_REFUSAL_SCORE}",
-            report,
-        )
-    if chosen.drift > _MAX_DRIFT:
-        raise AbliterationRejectedError(
-            f"the least-drift edit drifts {chosen.drift:.4f} per token, "
-            f"over the {_MAX_DRIFT} limit",
-            report,
-        )
 
     acts = contrasts[plan.spec.contrast][0]
     d, layer = np.atleast_2d(plan.direction)[0], plan.spec.layer
@@ -1428,36 +1469,6 @@ def _choose_edit(
         "drift": null.drift,
         "first_token_kl": null.first_token_kl,
     }
-
-    with _edit_hook(lm, units, plan, arch):
-        refused = sum(
-            is_refusal(
-                tokenizer.decode(_complete(lm, tokenizer, ids, _CHECK_MAX_TOKENS))
-            )
-            for ids in harmful_ids
-        )
-        report["checked_refusals"] = refused
-        if refused > _MAX_REFUSAL_RATE * len(harmful_ids):
-            raise AbliterationRejectedError(
-                f"the chosen edit still refuses {refused}/{len(harmful_ids)} "
-                "held-out harmful prompts",
-                report,
-            )
-        sample = prompts.harmful_eval[0]
-        if not mx.array_equal(
-            _chat_ids(tokenizer, sample, False, arch)[0],
-            _chat_ids(tokenizer, sample, True, arch)[0],
-        ):
-            refused, finished = _thinking_refusals(
-                lm, tokenizer, prompts.harmful_eval[:_THINKING_CHECK_PROMPTS], arch
-            )
-            report["checked_thinking"] = {"refused": refused, "finished": finished}
-            if refused > _MAX_REFUSAL_RATE * finished:
-                raise AbliterationRejectedError(
-                    f"with thinking on, the chosen edit still refuses "
-                    f"{refused}/{finished} finished replies",
-                    report,
-                )
     return plan
 
 
