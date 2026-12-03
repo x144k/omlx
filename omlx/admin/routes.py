@@ -7503,6 +7503,7 @@ async def get_session_context(is_admin: bool = Depends(require_admin)):
     """Context size of the latest chat request against its model's limit.
 
     Requests from every client and model share one value; the latest wins.
+    ``chat_gauge`` is the gauge the chat page last displayed, as it sent it.
     """
     from ..server import get_max_context_window
     from ..server_metrics import get_server_metrics
@@ -7518,7 +7519,33 @@ async def get_session_context(is_admin: bool = Depends(require_admin)):
         "total_tokens": total,
         "context_ceiling": ceiling,
         "pct_of_ceiling": round(100.0 * total / ceiling, 2) if ceiling else 0.0,
+        "chat_gauge": _chat_context_gauge or None,
     }
+
+
+_chat_context_gauge: dict[str, Any] = {}
+
+
+class ChatContextGaugeRequest(BaseModel):
+    """Context gauge values exactly as the chat page displays them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chat_id: str | None
+    model_id: str | None
+    used_tokens: int = Field(ge=0)
+    context_window: int = Field(ge=1)
+    percent: int = Field(ge=0, le=100)
+
+
+@router.put("/api/session/context")
+async def put_session_context(
+    request: ChatContextGaugeRequest, is_admin: bool = Depends(require_admin)
+):
+    """Store the context gauge the chat page displays; the latest page wins."""
+    _chat_context_gauge.clear()
+    _chat_context_gauge.update(request.model_dump(), updated_at=time.time())
+    return {"success": True}
 
 
 @router.post("/api/mcp/reload")
