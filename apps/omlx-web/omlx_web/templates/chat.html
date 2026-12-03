@@ -2330,6 +2330,7 @@
                 </div>
                 <!-- Context usage capsule: tokens · % + a ring. Hover for the exact count. -->
                 <div x-show="currentModel && contextTokensUsed() > 0" x-cloak
+                    x-effect="publishContextGauge(contextTokensUsed(), contextWindowForCurrentModel(), contextUsagePercent())"
                     class="flex items-center justify-end gap-3 mt-1.5 px-1">
                     <!-- Context capsule -->
                     <div class="relative flex-shrink-0" x-data="{ ctxHover: false }"
@@ -8134,6 +8135,24 @@
         const win = this.contextWindowForCurrentModel();
         if (!win || !used) return 0;
         return Math.min(100, Math.round((used / win) * 100));
+    },
+
+    publishContextGauge(used, contextWindow, percent) {
+        const body = JSON.stringify({
+            chat_id: this.currentChatId || null,
+            model_id: this.resolveGatewayModelId(this.currentModel) || null,
+            used_tokens: used,
+            context_window: contextWindow,
+            percent,
+        });
+        if (body === this._publishedContextGauge) return;
+        this._publishedContextGauge = body;
+        fetch('/admin/api/session/context', {
+            method: 'PUT',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+        });
     },
 
     filteredChatHistory() {

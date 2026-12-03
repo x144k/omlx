@@ -67,7 +67,28 @@ def test_session_context_reports_the_latest_request_against_its_limit(client):
         "total_tokens": 6_000,
         "context_ceiling": 8_000,
         "pct_of_ceiling": 75.0,
+        "chat_gauge": None,
     }
+
+
+def test_session_context_returns_the_chat_gauge_as_sent(client):
+    client, _ = client
+    gauge = {
+        "chat_id": "chat-1",
+        "model_id": "profile-a",
+        "used_tokens": 6_144,
+        "context_window": 32_768,
+        "percent": 19,
+    }
+
+    with (
+        patch.dict("omlx.admin.routes._chat_context_gauge", clear=True),
+        patch("omlx.admin.routes.time.time", return_value=1_000.0),
+    ):
+        assert client.put("/admin/api/session/context", json=gauge).status_code == 200
+        response = client.get("/admin/api/session/context")
+
+    assert response.json()["chat_gauge"] == {**gauge, "updated_at": 1_000.0}
 
 
 def test_usage_requires_admin(client):
