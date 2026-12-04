@@ -6485,7 +6485,7 @@ def _source_imatrix_signature(
         # captured activations cannot be reused.
         signature["layer_walk"] = "conv_mask_v1"
     elif _is_qwen4_exp_config(config):
-        signature["layer_walk"] = "qwen4_mtp_batch_positions_v1"
+        signature["layer_walk"] = "qwen4_mtp_batch_positions_lm_head_v1"
     elif str(config.get("model_type", "")).lower() == "deepseek_v41":
         signature["layer_walk"] = "deepseek_v41_full_forward_v1"
     elif str(config.get("model_type", "")).lower() == "glm5_next":
@@ -10221,14 +10221,18 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
         "longcat_flash_lite_sparse",
         *_HY_V4_MODEL_TYPES,
         *_QWEN3_5_STREAM_MODEL_TYPES,
-    ):
+    ) and not is_qwen4_exp_model_type(model_type):
         return False
     core = getattr(language_model, "model", None)
     if model_type in _HY_V4_MODEL_TYPES and core is not None:
         # Hy4 collapses its streams with a learned head before the norm.
         hidden = core.hc_head(hidden)
+    # Qwen4-Exp has no final norm: lm_head reads its stream mixer's output.
+    norm_name = (
+        "hyper_connection_mixer" if is_qwen4_exp_model_type(model_type) else "norm"
+    )
     return _collect_untied_lm_head_imatrix(
-        core, hidden, collector, "language_model.lm_head"
+        core, hidden, collector, "language_model.lm_head", norm_name=norm_name
     )
 
 
@@ -11395,6 +11399,9 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
         norm_key, name = "model.final_layernorm.weight", "lm_head"
     elif _stream_source_model_type(config) == "bailing_hybrid":
         norm_key, name = "model.norm.weight", "lm_head"
+    elif is_qwen4_exp_model_type(_stream_source_model_type(config)):
+        norm_key = "language_model.model.hyper_connection_mixer.hc_norm.weight"
+        name = "language_model.lm_head"
     else:
         norm_key, name = "language_model.model.norm.weight", "language_model.lm_head"
     head_key = f"{name}.weight"
@@ -11404,28 +11411,52 @@ def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     if _is_hy_v4_config(config):
         collapse = _streamed_hy_v4_hc_head(plan, config)
     head_weight = plan.pop(head_key)
-    norm_weight = plan.pop(norm_key)
-    args, _ = _streamed_text_args(source, config)
     hidden_size = int(head_weight.shape[1])
-    norm = nn.RMSNorm(hidden_size, eps=float(args.rms_norm_eps))
-    norm.weight = norm_weight
+    mixer_prefix = None
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
+        from mlx_vlm.models.qwen4_exp.config import TextConfig
+        from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+        # Qwen4-Exp has no final norm: lm_head reads its stream mixer's output.
+        norm = Qwen4ExpGatedResidual(
+            TextConfig.from_dict(config["text_config"]), use_combine=False
+        )
+        mixer_prefix = "language_model.model.hyper_connection_mixer."
+        norm.load_weights(
+            [
+                (k[len(mixer_prefix) :], plan.pop(k))
+                for k in list(plan)
+                if k.startswith(mixer_prefix)
+            ],
+            strict=True,
+        )
+    else:
+        args, _ = _streamed_text_args(source, config)
+        norm = nn.RMSNorm(hidden_size, eps=float(args.rms_norm_eps))
+        norm.weight = plan.pop(norm_key)
     head = nn.Linear(hidden_size, int(head_weight.shape[0]), bias=False)
     head.weight = head_weight
     norm.eval()
     head.eval()
     mx.eval(norm.parameters(), head.parameters())
     before = len(collector.entries)
-    for hidden in working:
-        if collapse is not None:
-            h = collapse(hidden)
-        elif getattr(hidden, "ndim", 0) == 4:
-            h = hidden.mean(axis=2)
-        else:
-            h = hidden
-        collector.collect_dense(name, head, norm(h))
-    del norm, head, head_weight, norm_weight, collapse
+    if mixer_prefix is not None:
+        collector.install(norm, name_prefix=mixer_prefix)
+    try:
+        for hidden in working:
+            if collapse is not None:
+                h = collapse(hidden)
+            elif getattr(hidden, "ndim", 0) == 4:
+                h = hidden.mean(axis=2)
+            else:
+                h = hidden
+            collector.collect_dense(name, head, norm(h))
+    finally:
+        if mixer_prefix is not None:
+            collector.restore(norm)
+    del norm, head, head_weight, collapse
     mx.clear_cache()
-    return 1 if len(collector.entries) > before else 0
+    return len(collector.entries) - before
 
 
 def _collect_streamed_glm5_next_mtp(
@@ -11914,6 +11945,7 @@ def _collect_imatrix_streaming(
         if (
             is_glm5_next
             or is_hy_v4
+            or is_qwen4_exp
             or _is_qwen3_5_stream(config)
             or _stream_source_model_type(config)
             in ("flint", "jamba", "step3p7", "bailing_hybrid")

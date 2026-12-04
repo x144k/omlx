@@ -9758,6 +9758,7 @@ class TestStreamedCalibration:
         )
         first = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert first.metadata["collection"]["processed_samples"] == 4
+        assert "language_model.lm_head" in first.entries
         expected = {
             key: value
             for key, value in resident.items()
