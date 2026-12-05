@@ -2,6 +2,7 @@
 """Unit tests for accuracy evaluation modules."""
 
 import asyncio
+import socket
 import subprocess
 from unittest.mock import MagicMock
 
@@ -344,6 +345,32 @@ class TestLiveCodeBench:
             timeout=30,
         )
         assert result.stdout.split() == ["7", "x"], result.stderr
+
+    def test_generated_code_cannot_write_outside_its_dir_or_connect(self, tmp_path):
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        script = run_dir / "solution.py"
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+            script.write_text(
+                "import socket\n"
+                "def attempt(action):\n"
+                "    try:\n"
+                "        action()\n"
+                "    except OSError as e:\n"
+                "        return type(e).__name__\n"
+                "    return 'ok'\n"
+                f"print(attempt(lambda: open({str(run_dir / 'own.txt')!r}, 'w').close()))\n"
+                f"print(attempt(lambda: open({str(tmp_path / 'outside.txt')!r}, 'w').close()))\n"
+                f"print(attempt(lambda: socket.create_connection(('127.0.0.1', {port})).close()))\n"
+            )
+            result = subprocess.run(
+                limited_python_command(str(script), 1 << 30, 7),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        assert result.stdout.split() == ["ok", "PermissionError", "PermissionError"], result.stderr
 
 
 # --- HumanEval Tests ---
