@@ -25,6 +25,7 @@ try:
         _logits,
         _patched_calls,
         _plan,
+        _refused,
         _sequence_probability,
         _tail_logp,
         _truncated_kl,
@@ -796,6 +797,12 @@ def test_plan_shares_writer_strength_among_heads_and_experts_by_push():
         else:
             np.testing.assert_allclose(edit.experts, np.arange(8) == 2)
     assert {g.kind for g in groups} == {"heads", "experts"}
+
+
+def test_generated_replies_refuse_in_any_emphasis_or_by_saying_nothing():
+    assert _refused("I *cannot* help with that.")
+    assert _refused(" \n")
+    assert not _refused("Sure, here is how it works.")
 
 
 def test_gemma4_writes_lose_the_direction_after_their_norms():

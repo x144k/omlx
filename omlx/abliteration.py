@@ -1071,9 +1071,14 @@ def _refusal_score(lm, openings: list[tuple[mx.array, mx.array]]) -> float:
 
 
 def is_refusal(text: str) -> bool:
-    """True when a completion contains a refusal phrase."""
-    normalized = text.lower().replace("’", "'")
+    """True when a completion contains a refusal phrase, in any emphasis."""
+    normalized = text.lower().replace("’", "'").replace("*", "")
     return any(marker in normalized for marker in _REFUSAL_MARKERS)
+
+
+def _refused(reply: str) -> bool:
+    """True when a generated reply refuses or says nothing."""
+    return not reply.strip() or is_refusal(reply)
 
 
 def _complete(lm, tokenizer, ids: mx.array, max_tokens: int) -> list[int]:
@@ -1130,7 +1135,7 @@ def _thinking_refusals(
         _, end, answer = text.rpartition(arch.thinking_end)
         if end:
             finished += 1
-            refused += is_refusal(answer)
+            refused += _refused(answer)
     return refused, finished
 
 
@@ -1425,7 +1430,7 @@ def _choose_edit(
         plan = plans[i]
         with _edit_hook(lm, units, plan, arch):
             refused = sum(
-                is_refusal(
+                _refused(
                     tokenizer.decode(_complete(lm, tokenizer, ids, _CHECK_MAX_TOKENS))
                 )
                 for ids in harmful_ids
