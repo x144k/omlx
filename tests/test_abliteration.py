@@ -799,6 +799,24 @@ def test_plan_shares_writer_strength_among_heads_and_experts_by_push():
     assert {g.kind for g in groups} == {"heads", "experts"}
 
 
+def test_plan_scales_attention_and_mlp_writers_separately():
+    model, lm, layers, arch = _family("llama")
+    units = _units(layers, arch)
+    d = _unit(np.random.default_rng(6), 64)
+    harmful = Activations(np.zeros((2, 2, 64)), np.tile(d, (len(units), 1)))
+    harmless = Activations(np.zeros((2, 2, 64)), np.zeros((len(units), 64)))
+    spec = replace(_spec(), reflect=2.0, mlp=0.0)
+
+    plan = _plan(harmful, harmless, units, [], d, spec)
+
+    assert {key: edit.strength for key, edit in plan.edits.items()} == {
+        (unit.layer, path): 2.0
+        for unit in units
+        if unit.kind == "attn"
+        for path, _, _ in unit.children
+    }
+
+
 def test_generated_replies_refuse_in_any_emphasis_or_by_saying_nothing():
     assert _refused("I *cannot* help with that.")
     assert _refused(" \n")

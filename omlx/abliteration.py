@@ -124,6 +124,8 @@ _REFINEMENTS = (
     {"clean": True},
     {"reflect": 1.25},
     {"reflect": 2.0},
+    {"mlp": 0.0},
+    {"reflect": 2.0, "mlp": 0.0},
     {"heads": True},
     {"experts": True},
     {"readout": 1.0},
@@ -221,7 +223,8 @@ class EditSpec:
     input-column norms ("columns", exact removal) or hidden-row norms
     ("rows", magnitude-preserving, approximate). ``clean`` also keeps the
     direction off the main axes of benign variation. ``reflect`` scales the
-    attention writers' strengths (2 reflects them across the direction).
+    attention writers' strengths (2 reflects them across the direction) and
+    ``mlp`` the MLP writers' strengths (0 leaves them stock).
     ``heads`` and ``experts`` share a writer's strength out among its
     attention heads or routed experts by their own push. A nonzero
     ``readout`` reads the direction through the benign covariance,
@@ -235,6 +238,7 @@ class EditSpec:
     norm: str = "none"
     clean: bool = False
     reflect: float = 1.0
+    mlp: float = 1.0
     heads: bool = False
     experts: bool = False
     readout: float = 0.0
@@ -541,7 +545,9 @@ def _plan(
 ) -> EditPlan:
     push = (harmful.writers - harmless.writers) @ np.atleast_2d(remove)[0]
     strengths = writer_strengths(push, spec.coverage)
-    strengths *= np.where([unit.kind == "attn" for unit in units], spec.reflect, 1.0)
+    strengths *= np.where(
+        [unit.kind == "attn" for unit in units], spec.reflect, spec.mlp
+    )
     plan = _directed(units, remove, strengths, spec, read)
     for n, group in enumerate(groups):
         edit = plan.edits.get((units[group.unit].layer, group.path))
