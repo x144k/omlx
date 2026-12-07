@@ -1019,7 +1019,7 @@ def universal_quant_predicate(
             return bits(5)
 
     if any(p in path for p in ("qkv_proj", "in_proj_qkv", "attn_qkv")):
-        if sensitive:
+        if sensitive or base_bits >= 5:
             return bits(5)
 
     if any(p in path for p in ("in_proj_z", "in_proj_a", "in_proj_b", "delta_net")):

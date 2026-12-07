@@ -356,6 +356,16 @@ class TestUniversalQuantPredicate:
         result = universal_quant_predicate(path, module, dense_config)
         assert result is not False
 
+    def test_qwen4_gdn_in_projections_share_one_format_at_oq8(self):
+        prefix = "language_model.model.layers.10.linear_attn"
+        specs = {
+            name: _get_predicate_bits(
+                f"{prefix}.{name}.weight", self._qwen4_config(), 8, 64
+            )
+            for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+        }
+        assert specs == dict.fromkeys(specs, (8, 128, "affine"))
+
     # Stage 1: High-precision protection
 
     def test_ssm_output_8bit(self, dense_config, module):
