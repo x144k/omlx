@@ -35,6 +35,7 @@ from mlx_vlm.utils import load as vlm_load
 
 from omlx.admin.benchmark import _load_bench_corpus
 from omlx.engine.vlm import _force_qwen4_exp_sanitize_on_load
+from omlx.model_settings import is_qwen4_exp_model_type
 from omlx.utils.model_loading import load_text_model, maybe_apply_pre_load_patches
 
 CORPORA = ("code_python", "novel_en")
@@ -49,7 +50,7 @@ def windows(tokenizer, corpus: str, count: int, length: int) -> np.ndarray:
 def load(path: Path):
     """Load like the server: Qwen4-Exp goes through the VLM engine's path."""
     config = json.loads((path / "config.json").read_text())
-    if config.get("model_type") != "qwen4_exp":
+    if not is_qwen4_exp_model_type(config.get("model_type")):
         return load_text_model(str(path))
     maybe_apply_pre_load_patches(str(path), for_vlm=True)
     with _force_qwen4_exp_sanitize_on_load(path):
