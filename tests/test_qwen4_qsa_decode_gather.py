@@ -840,6 +840,30 @@ def test_qwen4_prefill_memory_marker_tracks_query_width():
     assert cache._omlx_last_prefill_gathered is True
 
 
+def test_qwen4_narrow_window_gathers_from_context_crossover():
+    config = _tiny_text_config()
+    language = _language()
+    attention = language.Qwen4ExpAttention(config)
+    length = memory_monitor._QWEN4_GATHERED_MIN_CONTEXT
+    shape = (1, config.num_key_value_heads, length, config.head_dim)
+    cache = language.QSAKVCache()
+    cache.state = (
+        mx.random.normal(shape),
+        mx.random.normal(shape),
+        mx.random.normal((1, length, config.indexer_head_dim)),
+        mx.arange(length, dtype=mx.int32)[None],
+    )
+
+    mx.eval(attention(mx.zeros((1, 4, config.hidden_size)), cache=cache))
+    assert cache._omlx_last_prefill_gathered is True
+    assert (
+        attention._gathered_text_prefill_eligible(
+            mx.zeros((1, 1, config.hidden_size)), None, cache, None, None, False
+        )
+        is False
+    )
+
+
 # One-launch decode selection and selected-keys SDPA against MLX. The selection
 # kernel must give the same mask as the argpartition path: same FP32 scores, the
 # highest block indices on ties, NaN above +inf. The masked SDPA visits only the

@@ -59,17 +59,19 @@ except ImportError:
 # score-matrix allocation.
 _SDPA_VECTOR_QUERY_TOKEN_THRESHOLD = 8
 
-# Narrower Qwen4 windows (Lightning MTP) stay on masked SDPA (M5 crossover).
+# MLX's vector kernel beats the gathered arm for 2-4 row windows up to about
+# 32k cached tokens on an M5 Max; wider windows below 16 rows share the cut.
 _QWEN4_GATHERED_MIN_QUERY_TOKENS = 16
+_QWEN4_GATHERED_MIN_CONTEXT = 32768
 
 
 def qwen4_gathered_prefill_route(
     query_tokens: int, cache_tokens: int, indexer_budget: int
 ) -> bool:
     """Whether Qwen4 text prefill uses sparse gathered QSA."""
-    return (
+    return cache_tokens + query_tokens > indexer_budget and (
         query_tokens >= _QWEN4_GATHERED_MIN_QUERY_TOKENS
-        and cache_tokens + query_tokens > indexer_budget
+        or (query_tokens > 1 and cache_tokens >= _QWEN4_GATHERED_MIN_CONTEXT)
     )
 
 
