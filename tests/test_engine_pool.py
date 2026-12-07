@@ -2869,6 +2869,27 @@ class TestEnginePoolEviction:
             with pytest.raises(InsufficientMemoryError):
                 await pool.get_engine("model-b")
 
+    @pytest.mark.asyncio
+    async def test_model_over_ceiling_is_refused_without_eviction(
+        self, tight_memory_pool
+    ):
+        pool = tight_memory_pool
+        pool._entries["model-b"].estimated_size = 3000
+
+        mock_engine = MagicMock()
+        mock_engine.start = AsyncMock()
+        mock_engine.stop = AsyncMock()
+        mock_engine.has_active_requests.return_value = False
+
+        with patch("omlx.engine_pool.BatchedEngine", return_value=mock_engine):
+            await pool.get_engine("model-a")
+            with pytest.raises(ModelTooLargeError) as exc_info:
+                await pool.get_engine("model-b")
+
+        assert exc_info.value.model_size == 3000
+        assert exc_info.value.ceiling == 2500
+        assert pool._entries["model-a"].engine is mock_engine
+
 
 class TestAdmissionSoftTargetEviction:
     """#2319: idle-model eviction starts at the soft watermark, before load.

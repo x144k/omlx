@@ -3032,8 +3032,8 @@ class EnginePool:
 
             # Pre-load admission against the memory ceiling from the
             # process memory enforcer (min of static and dynamic). Try
-            # evicting LRU non-pinned models first; if the model still
-            # cannot fit after evicting everything available, raise.
+            # evicting LRU non-pinned models first unless the model alone
+            # exceeds an enforced ceiling; if it still cannot fit, raise.
             #
             # Eviction starts at the enforcer's *soft* watermark, not the
             # ceiling (#2319): the soft..ceiling band is exactly the
@@ -3122,7 +3122,8 @@ class EnginePool:
                     projected = current + admission_size
                     if projected <= evict_target:
                         break
-                    victim = self._find_lru_victim()
+                    never_fits = not best_effort and admission_size > ceiling
+                    victim = None if never_fits else self._find_lru_victim()
                     if victim is not None:
                         logger.info(
                             f"Evicting '{victim}' to fit '{model_id}' "
@@ -3218,7 +3219,7 @@ class EnginePool:
                     # ModelTooLargeError when the model alone exceeds the
                     # ceiling (no chance of fitting), InsufficientMemoryError
                     # when current usage leaves no room.
-                    if admission_size > ceiling:
+                    if never_fits:
                         binding, advice = self._ceiling_binding_and_advice(
                             ceiling=ceiling,
                             current=failure_current,
