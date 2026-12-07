@@ -3,8 +3,8 @@
 
 import asyncio
 import contextlib
-import importlib
 import os
+import tempfile
 import threading
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -400,12 +400,10 @@ async def test_cancel_during_scoring_drains_only_current_score(
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_real_code_scoring_subprocess_cleanup(cls, cancel, monkeypatch, tmp_path):
     bench = cls()
-    module = importlib.import_module(cls.__module__)
-    marker = tmp_path / "started"
     release = tmp_path / "release"
     body = (
         "import os, pathlib, time\n"
-        f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
+        "pathlib.Path(__file__).with_name('started').write_text(str(os.getpid()))\n"
         f"while not pathlib.Path({str(release)!r}).exists():\n"
         "    time.sleep(0.005)\n"
     )
@@ -431,18 +429,13 @@ async def test_real_code_scoring_subprocess_cleanup(cls, cancel, monkeypatch, tm
     monkeypatch.setattr(
         bench, "format_prompt", lambda item: [{"role": "user", "content": item["id"]}]
     )
-    temp_files = []
-    original_temp = module.tempfile.NamedTemporaryFile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
-    def tracked_temp(*args, **kwargs):
-        result = original_temp(*args, **kwargs)
-        temp_files.append(result.name)
-        return result
-
-    monkeypatch.setattr(module.tempfile, "NamedTemporaryFile", tracked_temp)
-
-    async def wait_for_file():
-        while not marker.exists() or not marker.read_text():
+    async def wait_for_marker():
+        while True:
+            for marker in tmp_path.glob("*/started"):
+                if marker.read_text():
+                    return marker
             await asyncio.sleep(0.005)
 
     async with _running(
@@ -451,7 +444,7 @@ async def test_real_code_scoring_subprocess_cleanup(cls, cancel, monkeypatch, tm
         try:
             await engine.wait_started("q0", "q1")
             engine.release("q0")
-            await asyncio.wait_for(wait_for_file(), PROCESS_WAIT)
+            marker = await asyncio.wait_for(wait_for_marker(), PROCESS_WAIT)
             pid = int(marker.read_text())
             os.kill(pid, 0)
             if cancel:
@@ -471,5 +464,4 @@ async def test_real_code_scoring_subprocess_cleanup(cls, cancel, monkeypatch, tm
             assert result.correct_count == 2
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-    assert temp_files
-    assert all(not os.path.exists(path) for path in temp_files)
+    assert [path.name for path in tmp_path.iterdir()] == ["release"]

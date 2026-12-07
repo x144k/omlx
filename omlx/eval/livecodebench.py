@@ -15,13 +15,12 @@ import logging
 import os
 import re
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
-from .sandbox import limited_python_command
+from .sandbox import run_limited_python
 
 logger = logging.getLogger(__name__)
 
@@ -94,17 +93,11 @@ def _execute_code(code: str, stdin_input: str = "") -> tuple[str, bool, str]:
     Returns:
         (stdout, success, error_message)
     """
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", delete=False
-    ) as f:
-        f.write(code)
-        tmp_path = f.name
-
     try:
-        result = subprocess.run(
-            limited_python_command(
-                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
-            ),
+        result = run_limited_python(
+            code,
+            EXEC_MEMORY_LIMIT_BYTES,
+            EXEC_TIMEOUT_SECONDS + 5,
             input=stdin_input,
             capture_output=True,
             text=True,
@@ -123,11 +116,6 @@ def _execute_code(code: str, stdin_input: str = "") -> tuple[str, bool, str]:
         return "", False, "Execution timed out"
     except Exception as e:
         return "", False, str(e)[:500]
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
 
 
 class LiveCodeBenchBenchmark(BaseBenchmark):

@@ -4,6 +4,7 @@
 import asyncio
 import socket
 import subprocess
+import tempfile
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,7 +17,11 @@ from omlx.eval.gsm8k import GSM8KBenchmark, _extract_numeric_answer, _normalize_
 from omlx.eval.hellaswag import HellaSwagBenchmark
 from omlx.eval.jmmlu import JMMLUBenchmark
 from omlx.eval.kmmlu import KMMLUBenchmark
-from omlx.eval.livecodebench import LiveCodeBenchBenchmark, _extract_code
+from omlx.eval.livecodebench import (
+    LiveCodeBenchBenchmark,
+    _execute_code,
+    _extract_code,
+)
 from omlx.eval.mmlu import MMLUBenchmark, _parse_choices
 from omlx.eval.sandbox import limited_python_command
 from omlx.eval.truthfulqa import TruthfulQABenchmark
@@ -346,31 +351,30 @@ class TestLiveCodeBench:
         )
         assert result.stdout.split() == ["7", "x"], result.stderr
 
-    def test_generated_code_cannot_write_outside_its_dir_or_connect(self, tmp_path):
-        run_dir = tmp_path / "run"
-        run_dir.mkdir()
-        script = run_dir / "solution.py"
+    def test_generated_code_cannot_escape_its_run_dir(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        victim = tmp_path / "victim.txt"
+        victim.write_text("original")
         with socket.create_server(("127.0.0.1", 0)) as listener:
             port = listener.getsockname()[1]
-            script.write_text(
-                "import socket\n"
+            stdout, _, error = _execute_code(
+                "import os, socket, subprocess, sys\n"
                 "def attempt(action):\n"
                 "    try:\n"
                 "        action()\n"
                 "    except OSError as e:\n"
                 "        return type(e).__name__\n"
                 "    return 'ok'\n"
-                f"print(attempt(lambda: open({str(run_dir / 'own.txt')!r}, 'w').close()))\n"
+                "here = os.path.dirname(__file__)\n"
+                "print(attempt(lambda: open(os.path.join(here, 'own.txt'), 'w').close()))\n"
                 f"print(attempt(lambda: open({str(tmp_path / 'outside.txt')!r}, 'w').close()))\n"
                 f"print(attempt(lambda: socket.create_connection(('127.0.0.1', {port})).close()))\n"
+                f"print(attempt(lambda: os.link({str(victim)!r}, os.path.join(here, 'link'))))\n"
+                "print(attempt(lambda: os.kill(os.getppid(), 0)))\n"
+                "print(attempt(lambda: subprocess.run([sys.executable, '-c', ''])))\n"
+                "print(attempt(lambda: os.execv('/usr/bin/true', ['true'])))\n"
             )
-            result = subprocess.run(
-                limited_python_command(str(script), 1 << 30, 7),
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        assert result.stdout.split() == ["ok", "PermissionError", "PermissionError"], result.stderr
+        assert stdout.split() == ["ok"] + ["PermissionError"] * 6, error
 
 
 # --- HumanEval Tests ---

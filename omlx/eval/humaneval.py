@@ -15,12 +15,11 @@ import logging
 import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 
 from .base import BaseBenchmark
 from .datasets import deterministic_sample, load_jsonl
-from .sandbox import limited_python_command
+from .sandbox import run_limited_python
 
 logger = logging.getLogger(__name__)
 
@@ -114,15 +113,11 @@ def _execute_with_tests(code: str, test_code: str, entry_point: str) -> tuple[bo
 
 check({entry_point})
 """
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-        f.write(script)
-        tmp_path = f.name
-
     try:
-        result = subprocess.run(
-            limited_python_command(
-                tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
-            ),
+        result = run_limited_python(
+            script,
+            EXEC_MEMORY_LIMIT_BYTES,
+            EXEC_TIMEOUT_SECONDS + 5,
             capture_output=True,
             text=True,
             timeout=EXEC_TIMEOUT_SECONDS,
@@ -140,11 +135,6 @@ check({entry_point})
         return False, "Execution timed out"
     except Exception as e:
         return False, str(e)[:500]
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
 
 
 class HumanEvalBenchmark(BaseBenchmark):
