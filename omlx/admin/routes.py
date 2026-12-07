@@ -10304,8 +10304,7 @@ async def stream_benchmark(
     async def event_generator():
         # Replay-then-attach: see /api/bench/accuracy/{id}/stream for the
         # full rationale. The bench stream's terminal events are
-        # `upload_done` and `error` — `done` only marks the boundary
-        # between tests and upload.
+        # `upload_skipped` and `error`; `done` comes just before the skip.
         seen = 0
         try:
             while True:

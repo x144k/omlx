@@ -6,10 +6,8 @@ real-time progress reporting via SSE events.
 """
 
 import asyncio
-import json
 import logging
 import os
-import re
 import time
 import uuid
 from collections.abc import Callable
@@ -22,17 +20,13 @@ from typing import Any, Optional
 from pydantic import BaseModel, field_validator
 
 from ..custom_kernels.quant_matmul import fast as quant_fast
-from ..model_discovery import model_display_name
 from ..model_settings import (
-    QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
-    dflash_draft_quant_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
 from ..utils.model_loading import dflash_draft_for
-from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
 
@@ -51,8 +45,7 @@ _benchmark_runs: dict[str, "BenchmarkRun"] = {}
 # Valid prompt lengths for single request tests
 VALID_PROMPT_LENGTHS = [1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000]
 
-# Default token generation length for any request. Runs at a different
-# length stay out of the community leaderboard (see run_benchmark).
+# Default token generation length for any request.
 DEFAULT_GENERATION_LENGTH = 128
 
 # Valid batch sizes for continuous batching tests
@@ -189,7 +182,7 @@ class BenchmarkRun:
     SSE delivery model: events are appended to `events` (append-only
     log) under `cond`. Subscribers replay `events` from offset 0 then
     wait on `cond` for new entries. `terminal` is set once the final
-    event (`upload_done` / `error`) has been published so subscribers
+    event (`upload_skipped` / `error`) has been published so subscribers
     know to close their stream rather than wait for a follow-up.
     """
 
@@ -203,24 +196,17 @@ class BenchmarkRun:
     task: Optional[asyncio.Task] = None
     results: list[dict] = field(default_factory=list)
     error_message: str = ""
-    # Acceleration features active when the benchmark started. Results are
-    # uploaded either way; the flags ride along so the leaderboard can mark
-    # and filter them instead of silently mixing them in.
+    # Acceleration features active when the benchmark started.
     experimental_features: list[str] = field(default_factory=list)
-    # Same snapshot in the upload payload's shape: [{key, label, detail?}].
+    # Same snapshot as display objects: [{key, label, detail?}].
     feature_flags: list[dict] = field(default_factory=list)
-    # Performance-relevant subset of the model's settings at run start.
-    model_settings_snapshot: Optional[dict] = None
     # Host telemetry sampler, running for the duration of the tests.
     sampler: Optional[Any] = None
-    # Lifetime footprint high-water mark before the tests began, so the run's
-    # own peak can be told apart from a larger one set earlier in the process.
-    lifetime_footprint_at_start: int = 0
-    # Mirror of the upload SSE events so REST consumers (e.g. native Swift
-    # app polling /results) can render leaderboard status without opening
-    # the stream. Phases: "idle" → "uploading" → "done" | "skipped". The
-    # browser HTML still consumes the SSE stream directly; this is purely
-    # additive state that lives alongside it.
+    # Mirror of the upload_skipped SSE event so REST consumers (e.g. native
+    # Swift app polling /results) can render it without opening the stream.
+    # Phases: "idle" -> "skipped"; results are never uploaded. The browser HTML
+    # still consumes the SSE stream directly; this is purely additive state
+    # that lives alongside it.
     upload_state: dict = field(
         default_factory=lambda: {
             "phase": "idle",
@@ -228,8 +214,8 @@ class BenchmarkRun:
             "total": 0,
             "success_count": 0,
             "failed_count": 0,
-            "owner_hash": None,  # display hash, populated on upload_done
-            "skipped_reason": None,  # only "external_endpoint" reaches this now
+            "owner_hash": None,
+            "skipped_reason": None,  # "disabled", or "external_endpoint"
             # Always empty. Kept because BenchDTO.swift declares it non-optional,
             # so dropping the key would fail decoding on every app build that has
             # not been updated — which turns into a per-second error loop while the
@@ -240,12 +226,9 @@ class BenchmarkRun:
     )
 
 
-# Event types that close the SSE stream for a bench run. `done` is NOT
-# terminal — it marks "tests finished, upload starting"; the real end of
-# stream is `upload_done` (or `error`). `upload_skipped` is the external
-# endpoint's last event: without it here, subscribers to an external run would
-# wait for an `upload_done` that never comes.
-_BENCH_TERMINAL_TYPES = frozenset({"upload_done", "upload_skipped", "error"})
+# Event types that close the SSE stream for a bench run. `done` is not
+# terminal: clients close on the `upload_skipped` that always follows it.
+_BENCH_TERMINAL_TYPES = frozenset({"upload_skipped", "error"})
 
 
 @dataclass(frozen=True)
@@ -324,14 +307,7 @@ def _format_bits(value: Any) -> Optional[str]:
 
 
 def _derive_feature_flags(model_settings: Any) -> list[dict]:
-    """Build the upload projection of the active acceleration features.
-
-    Objects rather than bare keys: the app and omlx.ai ship independently, so
-    carrying the display label means a newly added feature renders correctly on
-    the site from day one instead of showing a raw snake_case key until the
-    next site deploy. Only active features are included — the site derives
-    "this run was accelerated" from the list being non-empty.
-    """
+    """Build the display objects of the active acceleration features."""
     flags: list[dict] = []
     for spec in _FEATURE_FLAG_SPECS:
         if not getattr(model_settings, spec.attr, False):
@@ -434,85 +410,7 @@ _UPLOADED_SETTING_FIELDS = (
     "qwen35_ane_prefill_cpu_shared_resource",
 )
 
-_PATH_VALUED_SETTING_FIELDS = frozenset(
-    {
-        "specprefill_draft_model",
-        "dflash_draft_model",
-        "vlm_mtp_draft_model",
-    }
-)
-
-# omlx.ai accepts up to 8192 bytes; the margin leaves room for the
-# benchmark_context label that is prepended at upload time.
-_MAX_UPLOADED_SETTINGS_BYTES = 6144
-
-
-# Settings that only one model family reads.
-_FAMILY_SETTING_PREFIXES = {
-    "deepseek_v41_": frozenset({"deepseek_v41"}),
-    "qwen4_": QWEN4_EXP_MODEL_TYPES,
-}
 _PREFILL_HELPER_WAIT_S = 600.0
-
-
-def _filter_uploaded_settings(
-    model_settings: Any, model_type: str | None = None
-) -> dict | None:
-    """Project model settings onto the uploadable allowlist.
-
-    With ``model_type``, settings of other model families are dropped and
-    toggles left unset report the value the model runs with.
-    """
-    to_dict = getattr(model_settings, "to_dict", None)
-    if not callable(to_dict):
-        return None
-    try:
-        raw = to_dict()
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"Benchmark: failed to serialize model settings: {e}")
-        return None
-
-    filtered: dict = {}
-    for key in _UPLOADED_SETTING_FIELDS:
-        if key not in raw:
-            continue
-        value = raw[key]
-        if key in _PATH_VALUED_SETTING_FIELDS and isinstance(value, str):
-            value = os.path.basename(value.rstrip("/")) or value
-        filtered[key] = value
-    if model_type is not None:
-        for key in list(filtered):
-            for prefix, family in _FAMILY_SETTING_PREFIXES.items():
-                if key.startswith(prefix) and model_type not in family:
-                    del filtered[key]
-        if oq_a8_model_supported(model_type):
-            filtered["a8_prefill_enabled"] = a8_prefill_on(model_settings)
-        else:
-            filtered.pop("a8_prefill_enabled", None)
-            filtered.pop("a8_prefill_min_tokens", None)
-        if model_type == "deepseek_v41":
-            filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
-                model_settings
-            )
-        if filtered.get("dflash_enabled"):
-            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
-                model_settings
-            )
-
-    if len(json.dumps(filtered, separators=(",", ":"))) > _MAX_UPLOADED_SETTINGS_BYTES:
-        logger.warning(
-            "Benchmark: model settings snapshot exceeded "
-            f"{_MAX_UPLOADED_SETTINGS_BYTES} bytes, uploading accelerator flags only"
-        )
-        filtered = {
-            spec.attr: filtered[spec.attr]
-            for spec in _FEATURE_FLAG_SPECS
-            if spec.attr in filtered
-        }
-        for key in ("turboquant_kv_scheme", "turboquant_kv_bits"):
-            if key in raw:
-                filtered[key] = raw[key]
-    return filtered
 
 
 def _setting_feature_flags(
@@ -595,19 +493,6 @@ async def _wait_for_prefill_helper(run: Any, engine: Any) -> dict | None:
     return None
 
 
-def _with_benchmark_context(
-    context_profile: BenchmarkContextProfile | str,
-    model_settings: dict | None,
-) -> dict:
-    """Prepend the benchmark context to the uploaded settings snapshot."""
-    settings = dict(model_settings or {})
-    settings.pop("benchmark_context", None)
-    return {
-        "benchmark_context": benchmark_context_label(context_profile),
-        **settings,
-    }
-
-
 def get_run(bench_id: str) -> Optional[BenchmarkRun]:
     """Get a benchmark run by ID."""
     return _benchmark_runs.get(bench_id)
@@ -653,7 +538,7 @@ _queue: list[tuple[str, BenchmarkRequest]] = []
 
 
 def queue_busy() -> bool:
-    """True while a run's `run_queue` task is alive, including during uploads."""
+    """True while a run's `run_queue` task is alive."""
     return any(
         r.task is not None and not r.task.done() for r in _benchmark_runs.values()
     )
@@ -730,12 +615,6 @@ async def run_queue(
 # of natural tokens rather than a predictable one-line loop.
 _BENCH_CORPUS_DIR = Path(__file__).parent / "bench_corpora"
 _PROMPT_BUILD_MAX_ATTEMPTS = 16
-
-
-def benchmark_context_label(profile: BenchmarkContextProfile | str) -> str:
-    """Return the user-facing label for a benchmark context profile."""
-    normalized = BenchmarkContextProfile(profile)
-    return BENCHMARK_CONTEXT_PROFILES[normalized].label
 
 
 @lru_cache(maxsize=len(BENCHMARK_CONTEXT_PROFILES))
@@ -1729,36 +1608,8 @@ OMLX_AI_BEST_URL = f"{OMLX_AI_API_URL}/best"
 _MAX_MODEL_NAME_LEN = 150
 
 
-def _detect_quantization(model_path: str) -> str:
-    """Detect model quantization from config.json or directory name.
-
-    Fallback chain: config.json → directory name → "unknown"
-    """
-    config_path = Path(model_path) / "config.json"
-    if config_path.exists():
-        try:
-            with open(config_path) as f:
-                config = json.load(f)
-            qconfig = config.get("quantization_config", {})
-            bits = qconfig.get("bits")
-            if bits is not None:
-                return f"{bits}bit"
-        except Exception:
-            pass
-
-    # Fallback: extract from directory name
-    dirname = Path(model_path).name
-    match = re.search(
-        r"(2bit|3bit|4bit|6bit|8bit|fp16|bf16|MXFP4|NVFP4)", dirname, re.IGNORECASE
-    )
-    if match:
-        return match.group(1).lower()
-
-    return "unknown"
-
-
 def _upload_model_name(model_id: str) -> str:
-    """Model name to publish: exactly what oMLX shows and its copy button copies.
+    """Model name to look up: exactly what oMLX shows and its copy button copies.
 
     Quantization and MLX suffixes used to be stripped here, which lost the one
     detail that distinguishes two builds of the same model on the leaderboard.
@@ -1769,39 +1620,11 @@ def _upload_model_name(model_id: str) -> str:
     return name[:_MAX_MODEL_NAME_LEN]
 
 
-def _upload_model_repo(
-    model_id: str, entry: Any = None, model_dirs: Any = None
-) -> Optional[str]:
-    """Org-qualified repo id to publish alongside the model name (#1808).
-
-    Uses the same derivation as the models UI display name: the HF repo id
-    when known, otherwise the org/leaf relative path under a configured
-    model dir. Returns None when nothing beyond the bare model id can be
-    derived (flat layouts), so the site simply shows no repo for those rows.
-    """
-    if entry is None:
-        return None
-    try:
-        derived = model_display_name(
-            model_id,
-            getattr(entry, "model_path", None),
-            list(model_dirs or []),
-            source_repo_id=getattr(entry, "source_repo_id", None),
-            source_path=getattr(entry, "source_path", None),
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"Benchmark: repo derivation failed: {e}")
-        return None
-    if not isinstance(derived, str) or derived == model_id or "/" not in derived:
-        return None
-    return derived[:_MAX_MODEL_NAME_LEN]
-
-
 def _sanitize_upload_error(resp: Any) -> str:
-    """Extract a user-presentable error string from a failed upload response.
+    """Extract a user-presentable error string from a failed omlx.ai response.
 
     Avoids dumping raw HTML bodies (e.g. Cloudflare's "Just a moment..."
-    challenge interstitial) into the dashboard's red-x error column.
+    challenge interstitial) into the error a client shows.
     Detects CF mitigation specifically so users get actionable context
     instead of a 5KB markup blob.
 
@@ -1848,287 +1671,6 @@ def _sanitize_upload_error(resp: Any) -> str:
     return text[:300] or f"HTTP {status}"
 
 
-async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
-    """Upload benchmark results to omlx.ai community benchmarks.
-
-    Sends each single-request result as a separate submission,
-    grouped by submission_group. Upload failures don't affect
-    the benchmark run status.
-    """
-    import requests
-
-    from .._version import __version__
-    from ..utils.hardware import (
-        compute_owner_hash,
-        get_chip_name,
-        get_gpu_core_count,
-        get_io_platform_uuid,
-        get_os_version,
-        get_total_memory_gb,
-        parse_chip_info,
-    )
-
-    # Accelerated runs upload too. They carry their flags so the leaderboard
-    # can mark and filter them, which is more useful than withholding the one
-    # set of numbers people most want to see.
-    run.upload_state["feature_flags"] = list(run.feature_flags)
-    if run.feature_flags:
-        logger.info(
-            "Benchmark upload tagged with acceleration flags: "
-            f"{[f['key'] for f in run.feature_flags]}"
-        )
-
-    run.upload_state["phase"] = "uploading"
-    await _send_event(
-        run,
-        {
-            "type": "progress",
-            "phase": "upload",
-            "message": "Uploading to community benchmarks...",
-            "current": 0,
-            "total": 0,
-        },
-    )
-
-    # Collect hardware info
-    chip_string = get_chip_name()
-    chip_name, chip_variant = parse_chip_info(chip_string)
-    memory_gb = round(get_total_memory_gb())
-    gpu_cores = get_gpu_core_count()
-    os_version = get_os_version()
-    omlx_version = __version__
-
-    # Compute owner_hash
-    owner_hash_full = None
-    owner_hash_display = None
-    io_uuid = get_io_platform_uuid()
-    if io_uuid:
-        owner_hash_full = compute_owner_hash(io_uuid, chip_name, gpu_cores, memory_gb)
-        # Display hash is without the verify character
-        owner_hash_display = owner_hash_full[:-1]
-
-    # Get model info
-    entry = engine_pool.get_entry(run.request.model_id)
-    model_path = entry.model_path if entry else ""
-    quantization = _detect_quantization(model_path)
-    model_name = _upload_model_name(run.request.model_id)
-
-    # Generate submission group
-    submission_group = str(uuid.uuid4())
-
-    # Peak process memory for the run. ri_lifetime_max_phys_footprint is a
-    # high-water mark since process start, so it only describes this benchmark
-    # when the benchmark actually set a new maximum — a server that previously
-    # held a larger model would otherwise report that older peak. Fall back to
-    # the sampler's own maximum, which is scoped to the run.
-    peak_footprint_gb = None
-    lifetime_end = get_lifetime_max_phys_footprint()
-    peak_bytes = 0
-    if lifetime_end and lifetime_end > run.lifetime_footprint_at_start:
-        peak_bytes = lifetime_end
-    elif run.sampler is not None:
-        peak_bytes = run.sampler.run_peak_footprint()
-    if peak_bytes > 0:
-        peak_footprint_gb = round(peak_bytes / (1024**3), 2)
-
-    # Collect single results and batch results
-    single_results = [r for r in run.results if r.get("test_type") == "single"]
-    uploadable_single_results = [
-        r for r in single_results if float(r.get("gen_tps", 0.0) or 0.0) > 0.0
-    ]
-    skipped_count = len(single_results) - len(uploadable_single_results)
-    batch_results = [r for r in run.results if r.get("test_type") == "batch"]
-
-    # Build batching_results from batch data
-    batching_results = []
-    pp1024_single = next((r for r in single_results if r.get("pp") == 1024), None)
-    if (
-        pp1024_single
-        and float(pp1024_single.get("gen_tps", 0.0) or 0.0) > 0.0
-        and batch_results
-    ):
-        baseline_tps = pp1024_single["gen_tps"]
-        batching_results.append(
-            {
-                "batch_size": 1,
-                "tg_tps": baseline_tps,
-                "speedup": 1.0,
-            }
-        )
-        for br in batch_results:
-            speedup = round(br["tg_tps"] / baseline_tps, 2) if baseline_tps > 0 else 1.0
-            batching_results.append(
-                {
-                    "batch_size": br["batch_size"],
-                    "tg_tps": br["tg_tps"],
-                    "speedup": speedup,
-                }
-            )
-
-    success_count = 0
-    failed_count = 0
-
-    if skipped_count:
-        logger.info(
-            f"Benchmark upload skipped {skipped_count} result(s) without "
-            f"measurable generation throughput"
-        )
-
-    for result in uploadable_single_results:
-        context_length = result["pp"]
-        peak_mem_gb = None
-        if result.get("peak_memory_bytes") and result["peak_memory_bytes"] > 0:
-            peak_mem_gb = round(result["peak_memory_bytes"] / (1024**3), 2)
-
-        payload = {
-            "chip_name": chip_name,
-            "chip_variant": chip_variant,
-            "memory_gb": memory_gb,
-            "gpu_cores": gpu_cores,
-            "omlx_version": omlx_version,
-            "os_version": os_version,
-            "model_name": model_name,
-            "quantization": quantization,
-            "context_length": context_length,
-            "context_profile": run.request.context_profile.value,
-            "pp_tps": result["processing_tps"],
-            "tg_tps": result["gen_tps"],
-            "ttft_ms": result.get("ttft_ms"),
-            "peak_memory_gb": peak_mem_gb,
-            "submission_group": submission_group,
-            "peak_footprint_gb": peak_footprint_gb,
-            "feature_flags": run.feature_flags,
-            "model_settings": _with_benchmark_context(
-                run.request.context_profile,
-                run.model_settings_snapshot,
-            ),
-            # Per-row: each context length has its own load window. Stays None
-            # when sampling was unavailable, so the site does not average
-            # fabricated zeros in as measurements.
-            "system_metrics": result.get("system_metrics"),
-        }
-
-        if owner_hash_full:
-            payload["owner_hash"] = owner_hash_full
-
-        # Attach batching_results only to the first submission (lowest context_length)
-        if context_length == uploadable_single_results[0]["pp"] and batching_results:
-            payload["batching_results"] = batching_results
-
-        try:
-            resp = await asyncio.to_thread(
-                requests.post,
-                OMLX_AI_API_URL,
-                json=payload,
-                timeout=15,
-            )
-
-            if resp.status_code == 201:
-                data = resp.json()
-                success_count += 1
-                result_dict = {
-                    "context_length": context_length,
-                    "id": data.get("id"),
-                    "url": data.get("url"),
-                }
-                run.upload_state["results"].append(result_dict)
-                await _send_event(
-                    run,
-                    {
-                        "type": "upload",
-                        "data": result_dict,
-                    },
-                )
-            elif resp.status_code == 409:
-                data = resp.json()
-                success_count += 1  # Duplicate is still ok
-                result_dict = {
-                    "context_length": context_length,
-                    "id": data.get("existing_id"),
-                    "url": data.get("existing_url"),
-                    "duplicate": True,
-                }
-                run.upload_state["results"].append(result_dict)
-                await _send_event(
-                    run,
-                    {
-                        "type": "upload",
-                        "data": result_dict,
-                    },
-                )
-            else:
-                failed_count += 1
-                error_msg = _sanitize_upload_error(resp)
-                result_dict = {
-                    "context_length": context_length,
-                    "error": error_msg,
-                }
-                run.upload_state["results"].append(result_dict)
-                await _send_event(
-                    run,
-                    {
-                        "type": "upload",
-                        "data": result_dict,
-                    },
-                )
-                # Surface the sanitized message to ops; the full body
-                # (truncated) goes to debug so it can still be retrieved
-                # from the log file if needed.
-                logger.warning(
-                    f"Benchmark upload failed for pp{context_length}: "
-                    f"{resp.status_code} {error_msg}"
-                )
-                if (resp.text or "")[:1] not in ("{", "["):
-                    logger.debug(
-                        "Benchmark upload non-JSON body (truncated): %r",
-                        (resp.text or "")[:500],
-                    )
-
-        except Exception as e:
-            failed_count += 1
-            result_dict = {
-                "context_length": context_length,
-                "error": str(e),
-            }
-            run.upload_state["results"].append(result_dict)
-            await _send_event(
-                run,
-                {
-                    "type": "upload",
-                    "data": result_dict,
-                },
-            )
-            logger.warning(f"Benchmark upload error for pp{context_length}: {e}")
-
-    run.upload_state["phase"] = "done"
-    run.upload_state["total"] = len(uploadable_single_results)
-    run.upload_state["success_count"] = success_count
-    run.upload_state["failed_count"] = failed_count
-    run.upload_state["skipped_count"] = skipped_count
-    run.upload_state["owner_hash"] = owner_hash_display
-    await _send_event(
-        run,
-        {
-            "type": "upload_done",
-            "data": {
-                "owner_hash": owner_hash_display,
-                "total": len(uploadable_single_results),
-                "success": success_count,
-                "failed": failed_count,
-                "skipped": skipped_count,
-                # Also on the event so SSE-only consumers (the HTML dashboard) get
-                # the flags without polling /results.
-                "feature_flags": run.feature_flags,
-            },
-        },
-    )
-
-    logger.info(
-        f"Benchmark upload complete: {success_count}/"
-        f"{len(uploadable_single_results)} succeeded, skipped={skipped_count}"
-    )
-
-
 async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     """Execute a complete benchmark run.
 
@@ -2156,10 +1698,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     lifted_concurrency: int | None = None
 
     try:
-        run.model_settings_snapshot = _with_benchmark_context(
-            request.context_profile,
-            None,
-        )
         # Snapshot experimental flags at run start. Settings can change mid-run,
         # and the produced numbers are tied to whatever was active when
         # generation actually ran.
@@ -2176,16 +1714,11 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                     _detect_experimental_features(model_settings)
                 )
                 run.feature_flags = _derive_feature_flags(model_settings)
-                run.model_settings_snapshot = _with_benchmark_context(
-                    request.context_profile,
-                    _filter_uploaded_settings(model_settings, model_type),
-                )
             except Exception as e:
                 logger.warning(
                     f"Benchmark: failed to read experimental flags for "
                     f"{request.model_id}: {e}"
                 )
-        lora_adapter = getattr(model_settings, "lora_adapter", None)
 
         # Phase 1: Unload all loaded models
         loaded_ids = engine_pool.get_loaded_model_ids()
@@ -2268,9 +1801,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 run.feature_flags.append(
                     {"key": "prefill_accelerator", "label": "Prefill Accelerator"}
                 )
-                run.model_settings_snapshot["prefill_accelerator"] = {
-                    key: value for key, value in helper.items() if key != "a8"
-                }
             run.feature_flags.extend(
                 _setting_feature_flags(
                     model_settings,
@@ -2371,7 +1901,6 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
 
         # Start host sampling after warmup: Metal shader and JIT compilation
         # would otherwise be folded into the CPU aggregates.
-        run.lifetime_footprint_at_start = get_lifetime_max_phys_footprint()
         try:
             run.sampler = SystemSampler()
             run.sampler.start()
@@ -2389,7 +1918,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
             # The settings flag only records intent. The load-time patch stores
             # what it actually compiled on the model, so the trace and the
-            # uploaded metadata reflect the runtime state (the patch can find
+            # reported flags reflect the runtime state (the patch can find
             # no eligible layers or drop layers at the program budget).
             loaded_model = getattr(engine, "_model", None)
             compiled_mlp = getattr(
@@ -2636,85 +2165,17 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             },
         )
 
-        # Aligned prompts intentionally use non-standard PP4097/8193/etc.
-        # Keep them local rather than mixing them into PP4096 leaderboard
-        # buckets or depending on the remote service accepting arbitrary PP.
-        if request.align_prompt_to_ane:
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "ane_aligned_prompt"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "ane_aligned_prompt",
-                    "features": run.feature_flags,
-                },
-            )
-            return
-
-        if request.generation_length != DEFAULT_GENERATION_LENGTH:
-            # Non-default generation lengths are used to test different
-            # scenarios; keep them out of the omlx.ai community leaderboard.
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "custom_generation_length"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "custom_generation_length",
-                    "features": run.feature_flags,
-                },
-            )
-            return
-
-        if lora_adapter:
-            # The leaderboard files results under the base checkpoint, which
-            # an adapter run does not measure.
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "lora_adapter"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "lora_adapter",
-                    "features": run.feature_flags,
-                },
-            )
-            return
-
-        if chat is not None:
-            # Splash runs measure a different engine; keep them out of the
-            # oMLX community leaderboard.
-            run.upload_state["phase"] = "skipped"
-            run.upload_state["skipped_reason"] = "splash"
-            await _send_event(
-                run,
-                {
-                    "type": "upload_skipped",
-                    "reason": "splash",
-                    "features": run.feature_flags,
-                },
-            )
-            return
-
-        # Upload results to omlx.ai (failures don't affect benchmark status)
-        try:
-            await _upload_to_omlx_ai(run, engine_pool)
-        except Exception as e:
-            logger.warning(f"Benchmark upload to omlx.ai failed: {e}")
-            await _send_event(
-                run,
-                {
-                    "type": "upload_done",
-                    "data": {
-                        "owner_hash": None,
-                        "total": 0,
-                        "success": 0,
-                        "failed": 0,
-                        "error": str(e),
-                    },
-                },
-            )
+        run.upload_state["phase"] = "skipped"
+        run.upload_state["skipped_reason"] = "disabled"
+        run.upload_state["feature_flags"] = list(run.feature_flags)
+        await _send_event(
+            run,
+            {
+                "type": "upload_skipped",
+                "reason": "disabled",
+                "features": run.feature_flags,
+            },
+        )
 
     except asyncio.CancelledError:
         run.status = "cancelled"

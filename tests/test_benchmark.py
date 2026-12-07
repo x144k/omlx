@@ -23,8 +23,6 @@ from omlx.admin.benchmark import (
     _compute_single_metrics,
     _derive_feature_flags,
     _detect_experimental_features,
-    _detect_quantization,
-    _filter_uploaded_settings,
     _generate_prompt,
     _load_bench_corpus,
     _log_ane_benchmark_trace,
@@ -33,7 +31,6 @@ from omlx.admin.benchmark import (
     _setting_feature_flags,
     _run_single_test,
     _upload_model_name,
-    _upload_model_repo,
     cleanup_old_runs,
     create_run,
     get_run,
@@ -800,8 +797,7 @@ class TestBenchmarkEngineSelection:
             ),
         )
         pool = _FakeBenchEnginePool(settings, engine)
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, pool)
+        await run_benchmark(run, pool)
         return run, pool
 
     @pytest.mark.asyncio
@@ -935,8 +931,7 @@ class TestBenchmarkEngineSelection:
                 model_id="m", prompt_lengths=[1024], generation_length=1
             ),
         )
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, pool)
+        await run_benchmark(run, pool)
 
         assert run.status == "completed"
         assert seen and all(seen), "both modes must be pinned during the run"
@@ -956,8 +951,7 @@ class TestBenchmarkEngineSelection:
         )
         pool = _FakeBenchEnginePool(engine=_FakeBenchEngine())
 
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, pool)
+        await run_benchmark(run, pool)
 
         assert run.status == "completed"
         assert [r["test_type"] for r in run.results] == ["single"]
@@ -996,11 +990,23 @@ class TestBenchmarkEngineSelection:
         )
         pool = _FakeBenchEnginePool(engine=engine)
 
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, pool)
+        await run_benchmark(run, pool)
 
         assert run.status == "completed"
         assert engine.calls[0]["max_tokens"] == 128
+
+    @pytest.mark.asyncio
+    async def test_results_stay_local_and_keep_their_flags(self):
+        run, _ = await self._run(settings=SimpleNamespace(mtp_enabled=True))
+
+        flags = [{"key": "lightning_mtp", "label": "Lightning MTP"}]
+        assert run.events[-1] == {
+            "type": "upload_skipped",
+            "reason": "disabled",
+            "features": flags,
+        }
+        assert run.upload_state["skipped_reason"] == "disabled"
+        assert run.upload_state["feature_flags"] == flags
 
     @pytest.mark.asyncio
     async def test_ane_warmup_executes_a_full_2048_token_prefill(self):
@@ -1036,8 +1042,7 @@ class TestBenchmarkEngineSelection:
             ),
         )
 
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, _FakeBenchEnginePool(engine=engine))
+        await run_benchmark(run, _FakeBenchEnginePool(engine=engine))
 
         assert run.status == "completed"
         # stream_generate reserves the final token for first decode, leaving
@@ -1200,221 +1205,6 @@ def test_prefill_helper_details_only_while_it_helps():
     assert _prefill_helper_details(MagicMock()) is None
 
 
-class TestFilterUploadedSettings:
-    """Allowlist projection — a denylist would ship every future field."""
-
-    def _settings(self, **overrides):
-        from omlx.model_settings import ModelSettings
-
-        return ModelSettings(**overrides)
-
-    def test_kv_compression_scheme_is_preserved(self):
-        settings = self._settings(turboquant_kv_enabled=True, turboquant_kv_scheme="affine4")
-        assert _filter_uploaded_settings(settings)["turboquant_kv_scheme"] == "affine4"
-
-    def test_performance_fields_are_kept(self):
-        out = _filter_uploaded_settings(
-            self._settings(
-                turboquant_kv_enabled=True,
-                turboquant_kv_bits=4,
-                mtp_enabled=True,
-                mtp_adaptive_max_depth=3,
-                index_cache_freq=4,
-                guided_grammar_enabled=True,
-                qwen35_ane_prefill_enabled=True,
-                qwen35_ane_prefill_sequence_length=2048,
-                qwen35_ane_prefill_fraction=0.53,
-                qwen35_ane_prefill_max_layers=64,
-                qwen35_ane_prefill_dual_ane=True,
-                qwen35_ane_prefill_gdn=True,
-                qwen35_ane_prefill_gdn_fraction=0.5,
-                qwen35_ane_prefill_gdn_max_layers=48,
-            )
-        )
-        assert out["turboquant_kv_bits"] == 4
-        assert out["mtp_adaptive_max_depth"] == 3
-        assert out["index_cache_freq"] == 4
-        assert out["guided_grammar_enabled"] is True
-        assert out["qwen35_ane_prefill_enabled"] is True
-        assert out["qwen35_ane_prefill_sequence_length"] == 2048
-        assert out["qwen35_ane_prefill_fraction"] == 0.53
-        assert out["qwen35_ane_prefill_max_layers"] == 64
-        assert out["qwen35_ane_prefill_dual_ane"] is True
-        assert out["qwen35_ane_prefill_gdn"] is True
-        assert out["qwen35_ane_prefill_gdn_fraction"] == 0.5
-        assert out["qwen35_ane_prefill_gdn_max_layers"] == 48
-
-    def test_shareable_performance_fields_are_kept(self):
-        out = _filter_uploaded_settings(
-            self._settings(
-                a8_prefill_enabled=True,
-                a8_prefill_min_tokens=64,
-                moe_expert_offload_enabled=True,
-                moe_expert_offload_resident_fraction=0.5,
-                dflash_draft_window_size=4096,
-                dflash_block_size=8,
-            )
-        )
-        assert out["a8_prefill_enabled"] is True
-        assert out["a8_prefill_min_tokens"] == 64
-        assert out["moe_expert_offload_enabled"] is True
-        assert out["moe_expert_offload_resident_fraction"] == 0.5
-        assert out["dflash_draft_window_size"] == 4096
-        assert out["dflash_block_size"] == 8
-
-    def test_full_snapshot_stays_under_the_size_cap(self):
-        from omlx.admin import benchmark as bench
-
-        out = _filter_uploaded_settings(
-            self._settings(
-                max_context_window=262144,
-                max_tokens=32768,
-                temperature=0.6,
-                top_p=0.95,
-                top_k=20,
-                min_p=0.0,
-                repetition_penalty=1.0,
-                presence_penalty=0.0,
-                enable_thinking=True,
-                thinking_budget_enabled=True,
-                thinking_budget_tokens=8192,
-                reasoning_parser="qwen3",
-                model_type_override="vlm",
-                index_cache_freq=4,
-                turboquant_kv_enabled=True,
-                turboquant_kv_bits=4,
-                specprefill_draft_model="/models/org/Qwen3-0.6B-specprefill-draft",
-                specprefill_keep_pct=0.5,
-                specprefill_threshold=2048,
-                dflash_enabled=True,
-                dflash_draft_model="/models/z-lab/Qwen3.8-27B-DFlash2-b16",
-                dflash_draft_quant_enabled=True,
-                dflash_draft_quant_weight_bits=4,
-                dflash_draft_quant_group_size=64,
-                dflash_draft_window_size=4096,
-                dflash_block_size=16,
-                dflash_verify_mode="adaptive",
-                vlm_mtp_draft_model="gemma-4-26B-A4B-it-assistant",
-                vlm_mtp_draft_block_size=8,
-                qwen35_ane_prefill_max_layers=64,
-            )
-        )
-        assert "temperature" in out, "must not fall back to accelerator flags only"
-        assert (
-            len(json.dumps(out, separators=(",", ":")))
-            <= bench._MAX_UPLOADED_SETTINGS_BYTES
-        )
-        # The site prepends the benchmark_context label; keep headroom for it.
-        assert bench._MAX_UPLOADED_SETTINGS_BYTES + 64 <= 8192
-
-    def test_free_text_and_organization_fields_are_dropped(self):
-        out = _filter_uploaded_settings(
-            self._settings(
-                display_name="my private name",
-                description="notes only I should see",
-                model_alias="alias",
-                is_favorite=True,
-                is_pinned=True,
-                is_default=True,
-                is_hidden=True,
-                active_profile_name="profile",
-                trust_remote_code=True,
-                ttl_seconds=60,
-            )
-        )
-        for key in (
-            "display_name",
-            "description",
-            "model_alias",
-            "is_favorite",
-            "is_pinned",
-            "is_default",
-            "is_hidden",
-            "active_profile_name",
-            "trust_remote_code",
-            "ttl_seconds",
-        ):
-            assert key not in out
-
-    def test_a_model_type_keeps_its_family_and_reports_resolved_toggles(self):
-        settings = self._settings(
-            deepseek_v41_engram_ssd_offload=True,
-            qwen4_ple_ssd_offload=True,
-            activation_fp16_enabled=True,
-            gpu_power_limit_w=60,
-        )
-        out = _filter_uploaded_settings(settings, "deepseek_v41")
-        # Unset A8 reports off and unset CED reports on.
-        assert out["a8_prefill_enabled"] is False
-        assert out["deepseek_v41_ced_prefill_enabled"] is True
-        assert out["deepseek_v41_engram_ssd_offload"] is True
-        assert "qwen4_ple_ssd_offload" not in out
-        assert out["activation_fp16_enabled"] is True and out["gpu_power_limit_w"] == 60
-        other = _filter_uploaded_settings(settings, "llama")
-        assert "a8_prefill_enabled" not in other
-        assert not [k for k in other if k.startswith(("deepseek_v41_", "qwen4_"))]
-        assert "dflash_draft_quant_enabled" not in other
-        drafted = self._settings(dflash_enabled=True, dflash_draft_model="/draft")
-        on = _filter_uploaded_settings(drafted, "qwen4_moe")
-        assert on["dflash_draft_quant_enabled"] is True
-
-    def test_grammar_body_is_dropped_but_the_toggle_is_kept(self):
-        out = _filter_uploaded_settings(
-            self._settings(
-                guided_grammar_enabled=True,
-                guided_grammar="root ::= " + "x" * 5000,
-            )
-        )
-        assert "guided_grammar" not in out
-        assert out["guided_grammar_enabled"] is True
-
-    def test_draft_model_paths_are_reduced_to_a_basename(self):
-        # The drafter's identity explains an MTP/DFlash result; the full path
-        # would leak the local filesystem layout and the OS username.
-        out = _filter_uploaded_settings(
-            self._settings(
-                dflash_enabled=True,
-                dflash_draft_model="/Users/someone/Workspace/models/Qwen3-0.6B-4bit",
-            )
-        )
-        assert out["dflash_draft_model"] == "Qwen3-0.6B-4bit"
-
-    def test_bare_draft_model_name_is_unchanged(self):
-        out = _filter_uploaded_settings(
-            self._settings(
-                dflash_enabled=True,
-                dflash_draft_model="Qwen3-0.6B-4bit",
-            )
-        )
-        assert out["dflash_draft_model"] == "Qwen3-0.6B-4bit"
-
-    def test_non_settings_object_returns_none(self):
-        assert _filter_uploaded_settings(SimpleNamespace()) is None
-
-    @pytest.mark.parametrize("scheme", ["turboquant", "affine4"])
-    def test_oversized_snapshot_falls_back_to_accelerator_flags(self, scheme):
-        # The fallback keeps every accelerator toggle, disabled ones included:
-        # knowing a feature was off is as useful as knowing it was on.
-        settings = self._settings(
-            mtp_enabled=True, turboquant_kv_enabled=True, turboquant_kv_scheme=scheme
-        )
-        with patch("omlx.admin.benchmark._MAX_UPLOADED_SETTINGS_BYTES", 10):
-            out = _filter_uploaded_settings(settings)
-        assert out == {
-            "dflash_enabled": False,
-            "specprefill_enabled": False,
-            "turboquant_kv_enabled": True,
-            "turboquant_kv_scheme": scheme,
-            "turboquant_kv_bits": 4,
-            "mtp_enabled": True,
-            "vlm_mtp_enabled": False,
-            "qwen35_ane_prefill_enabled": False,
-        }
-        # Everything else is gone.
-        assert "temperature" not in out
-        assert "max_context_window" not in out
-
-
 # =============================================================================
 # SSE event format tests
 # =============================================================================
@@ -1482,60 +1272,6 @@ class TestSSEEventFormat:
 
 
 # =============================================================================
-# Quantization detection tests
-# =============================================================================
-
-
-class TestDetectQuantization:
-    def test_from_config_json(self, tmp_path):
-        config = {"quantization_config": {"quant_method": "awq", "bits": 4}}
-        (tmp_path / "config.json").write_text(__import__("json").dumps(config))
-        assert _detect_quantization(str(tmp_path)) == "4bit"
-
-    def test_from_config_json_8bit(self, tmp_path):
-        config = {"quantization_config": {"bits": 8}}
-        (tmp_path / "config.json").write_text(__import__("json").dumps(config))
-        assert _detect_quantization(str(tmp_path)) == "8bit"
-
-    def test_from_dirname_4bit(self, tmp_path):
-        model_dir = tmp_path / "Qwen3-30B-A3B-4bit"
-        model_dir.mkdir()
-        assert _detect_quantization(str(model_dir)) == "4bit"
-
-    def test_from_dirname_fp16(self, tmp_path):
-        model_dir = tmp_path / "Llama-3-8B-fp16"
-        model_dir.mkdir()
-        assert _detect_quantization(str(model_dir)) == "fp16"
-
-    def test_from_dirname_bf16(self, tmp_path):
-        model_dir = tmp_path / "Model-bf16"
-        model_dir.mkdir()
-        assert _detect_quantization(str(model_dir)) == "bf16"
-
-    def test_from_dirname_mxfp4(self, tmp_path):
-        model_dir = tmp_path / "gpt-oss-120b-MXFP4"
-        model_dir.mkdir()
-        assert _detect_quantization(str(model_dir)) == "mxfp4"
-
-    def test_from_dirname_nvfp4(self, tmp_path):
-        model_dir = tmp_path / "Model-NVFP4"
-        model_dir.mkdir()
-        assert _detect_quantization(str(model_dir)) == "nvfp4"
-
-    def test_unknown_fallback(self, tmp_path):
-        model_dir = tmp_path / "SomeModel"
-        model_dir.mkdir()
-        assert _detect_quantization(str(model_dir)) == "unknown"
-
-    def test_config_takes_priority_over_dirname(self, tmp_path):
-        model_dir = tmp_path / "Model-4bit"
-        model_dir.mkdir()
-        config = {"quantization_config": {"bits": 8}}
-        (model_dir / "config.json").write_text(__import__("json").dumps(config))
-        assert _detect_quantization(str(model_dir)) == "8bit"
-
-
-# =============================================================================
 # Model name cleaning tests
 # =============================================================================
 
@@ -1569,330 +1305,6 @@ class TestUploadModelName:
 
     def test_truncates_to_the_leaderboard_limit(self):
         assert len(_upload_model_name("x" * 300)) == 150
-
-    def test_org_repo_from_two_level_layout(self):
-        # Organized layout: the org directory qualifies the repo id, matching
-        # what the local models UI shows (#1808).
-        entry = MagicMock(spec=["model_path", "source_repo_id"])
-        entry.model_path = "/models/mlx-community/Qwen3-30B-A3B-4bit"
-        entry.source_repo_id = None
-        assert (
-            _upload_model_repo(
-                "Qwen3-30B-A3B-4bit", entry=entry, model_dirs=[Path("/models")]
-            )
-            == "mlx-community/Qwen3-30B-A3B-4bit"
-        )
-
-    def test_flat_layout_has_no_repo(self):
-        # Flat layout: the parent is the scan root, never treated as an org.
-        entry = MagicMock(spec=["model_path", "source_repo_id"])
-        entry.model_path = "/models/Qwen3-30B-A3B-4bit"
-        entry.source_repo_id = None
-        assert (
-            _upload_model_repo(
-                "Qwen3-30B-A3B-4bit", entry=entry, model_dirs=[Path("/models")]
-            )
-            is None
-        )
-
-    def test_hf_cache_repo_uses_source_repo_id(self):
-        entry = MagicMock(spec=["model_path", "source_repo_id"])
-        entry.model_path = "/cache/models--mlx-community--Qwen3-4bit/snapshots/ab"
-        entry.source_repo_id = "mlx-community/Qwen3-4bit"
-        assert (
-            _upload_model_repo("mlx-community--Qwen3-4bit", entry=entry, model_dirs=[])
-            == "mlx-community/Qwen3-4bit"
-        )
-
-    def test_repo_none_without_entry(self):
-        assert _upload_model_repo("Qwen3-30B-A3B") is None
-
-
-class TestUploadToOmlxAi:
-    @pytest.mark.asyncio
-    async def test_upload_success(self):
-        """Test successful upload sends correct SSE events."""
-        from omlx.admin.benchmark import _upload_to_omlx_ai
-
-        run = BenchmarkRun(
-            bench_id="test-bench",
-            request=BenchmarkRequest(
-                model_id="Qwen3-30B-4bit",
-                prompt_lengths=[1024],
-            ),
-        )
-        run.results = [
-            {
-                "test_type": "single",
-                "pp": 1024,
-                "tg": 128,
-                "processing_tps": 500.0,
-                "gen_tps": 50.0,
-                "ttft_ms": 100.0,
-                "peak_memory_bytes": 8 * 1024**3,
-            },
-        ]
-
-        mock_entry = MagicMock()
-        mock_entry.model_path = "/models/Qwen3-30B-4bit"
-        mock_pool = MagicMock()
-        mock_pool.get_entry.return_value = mock_entry
-        mock_pool._settings_manager = None
-
-        mock_response = MagicMock()
-        mock_response.status_code = 201
-        mock_response.json.return_value = {
-            "id": "abc12345",
-            "url": "https://omlx.ai/benchmarks/abc12345",
-        }
-
-        mock_to_thread = AsyncMock(return_value=mock_response)
-
-        with patch("asyncio.to_thread", mock_to_thread):
-            await _upload_to_omlx_ai(run, mock_pool)
-
-        # Collect all events from the replay log.
-        events = list(run.events)
-
-        # Should have: progress, upload, upload_done
-        event_types = [e["type"] for e in events]
-        assert "progress" in event_types
-        assert "upload" in event_types
-        assert "upload_done" in event_types
-
-        upload_event = next(e for e in events if e["type"] == "upload")
-        assert upload_event["data"]["context_length"] == 1024
-        assert upload_event["data"]["id"] == "abc12345"
-
-        done_event = next(e for e in events if e["type"] == "upload_done")
-        assert done_event["data"]["success"] == 1
-        assert done_event["data"]["failed"] == 0
-
-    @pytest.mark.asyncio
-    async def test_upload_duplicate(self):
-        """Test 409 duplicate response is handled as success."""
-        from omlx.admin.benchmark import _upload_to_omlx_ai
-
-        run = BenchmarkRun(
-            bench_id="test-bench",
-            request=BenchmarkRequest(
-                model_id="Qwen3-30B-4bit",
-                prompt_lengths=[1024],
-            ),
-        )
-        run.results = [
-            {
-                "test_type": "single",
-                "pp": 1024,
-                "tg": 128,
-                "processing_tps": 500.0,
-                "gen_tps": 50.0,
-                "ttft_ms": 100.0,
-                "peak_memory_bytes": 0,
-            },
-        ]
-
-        mock_entry = MagicMock()
-        mock_entry.model_path = "/models/Qwen3-30B-4bit"
-        mock_pool = MagicMock()
-        mock_pool.get_entry.return_value = mock_entry
-        mock_pool._settings_manager = None
-
-        mock_response = MagicMock()
-        mock_response.status_code = 409
-        mock_response.json.return_value = {
-            "error": "Duplicate",
-            "existing_id": "xyz789",
-            "existing_url": "https://omlx.ai/benchmarks/xyz789",
-        }
-
-        mock_to_thread = AsyncMock(return_value=mock_response)
-
-        with patch("asyncio.to_thread", mock_to_thread):
-            await _upload_to_omlx_ai(run, mock_pool)
-
-        events = list(run.events)
-
-        upload_event = next(e for e in events if e["type"] == "upload")
-        assert upload_event["data"]["duplicate"] is True
-        assert upload_event["data"]["id"] == "xyz789"
-
-        done_event = next(e for e in events if e["type"] == "upload_done")
-        assert done_event["data"]["success"] == 1
-
-    @pytest.mark.asyncio
-    async def test_upload_skips_unmeasurable_generation_results(self):
-        """Rows without a measured decode rate are not uploaded."""
-        from omlx.admin.benchmark import _upload_to_omlx_ai
-
-        run = BenchmarkRun(
-            bench_id="test-bench",
-            request=BenchmarkRequest(
-                model_id="Qwen3-30B-4bit",
-                prompt_lengths=[1024, 8192],
-            ),
-        )
-        run.results = [
-            {
-                "test_type": "single",
-                "pp": 1024,
-                "tg": 128,
-                "processing_tps": 500.0,
-                "gen_tps": 0.0,
-                "ttft_ms": 100.0,
-                "peak_memory_bytes": 0,
-            },
-            {
-                "test_type": "single",
-                "pp": 8192,
-                "tg": 128,
-                "processing_tps": 500.0,
-                "gen_tps": 50.0,
-                "ttft_ms": 500.0,
-                "peak_memory_bytes": 0,
-            },
-        ]
-
-        mock_entry = MagicMock()
-        mock_entry.model_path = "/models/Qwen3-30B-4bit"
-        mock_pool = MagicMock()
-        mock_pool.get_entry.return_value = mock_entry
-        mock_pool._settings_manager = None
-
-        mock_response = MagicMock()
-        mock_response.status_code = 201
-        mock_response.json.return_value = {
-            "id": "abc12345",
-            "url": "https://omlx.ai/benchmarks/abc12345",
-        }
-        mock_to_thread = AsyncMock(return_value=mock_response)
-
-        with patch("asyncio.to_thread", mock_to_thread):
-            await _upload_to_omlx_ai(run, mock_pool)
-
-        assert mock_to_thread.await_count == 1
-
-        upload_events = [e for e in run.events if e["type"] == "upload"]
-        assert [e["data"]["context_length"] for e in upload_events] == [8192]
-
-        done_event = next(e for e in run.events if e["type"] == "upload_done")
-        assert done_event["data"]["total"] == 1
-        assert done_event["data"]["success"] == 1
-        assert done_event["data"]["failed"] == 0
-        assert done_event["data"]["skipped"] == 1
-
-    @pytest.mark.asyncio
-    async def test_upload_proceeds_when_acceleration_is_active(self):
-        """Accelerated runs upload too, carrying their flags."""
-        from omlx.admin.benchmark import _upload_to_omlx_ai
-
-        run = BenchmarkRun(
-            bench_id="test-bench",
-            request=BenchmarkRequest(
-                model_id="Qwen3-30B-4bit",
-                prompt_lengths=[1024],
-            ),
-            experimental_features=["dflash", "turboquant"],
-            feature_flags=[
-                {"key": "dflash", "label": "DFlash"},
-                {"key": "turboquant_kv_4bit", "label": "TurboQuant KV 4-bit"},
-            ],
-            model_settings_snapshot={"dflash_enabled": True},
-        )
-        run.results = [
-            {
-                "test_type": "single",
-                "pp": 1024,
-                "tg": 128,
-                "processing_tps": 500.0,
-                "gen_tps": 50.0,
-                "ttft_ms": 100.0,
-                "peak_memory_bytes": 8 * 1024**3,
-                "system_metrics": {"sample_count": 4, "interval_s": 1.0},
-            },
-        ]
-
-        mock_entry = MagicMock()
-        mock_entry.model_path = "/models/Qwen3-30B-4bit"
-        mock_pool = MagicMock()
-        mock_pool.get_entry.return_value = mock_entry
-        mock_pool._settings_manager = None
-
-        mock_response = MagicMock()
-        mock_response.status_code = 201
-        mock_response.json.return_value = {"id": "abc", "url": "https://omlx.ai/b/abc"}
-        mock_to_thread = AsyncMock(return_value=mock_response)
-
-        with patch("asyncio.to_thread", mock_to_thread):
-            await _upload_to_omlx_ai(run, mock_pool)
-
-        mock_to_thread.assert_awaited_once()
-        payload = mock_to_thread.await_args.kwargs["json"]
-        assert payload["feature_flags"] == [
-            {"key": "dflash", "label": "DFlash"},
-            {"key": "turboquant_kv_4bit", "label": "TurboQuant KV 4-bit"},
-        ]
-        assert payload["context_profile"] == "code_python"
-        assert payload["model_settings"] == {
-            "benchmark_context": "Code (Python)",
-            "dflash_enabled": True,
-        }
-        assert payload["system_metrics"] == {"sample_count": 4, "interval_s": 1.0}
-
-        event_types = [e["type"] for e in run.events]
-        assert "upload_done" in event_types
-        assert "upload_skipped" not in event_types
-        assert run.upload_state["phase"] == "done"
-        assert run.upload_state["feature_flags"] == run.feature_flags
-
-    @pytest.mark.asyncio
-    async def test_payload_carries_new_fields_when_unaccelerated(self):
-        """A plain run still sends the new keys, with empty/None values."""
-        from omlx.admin.benchmark import _upload_to_omlx_ai
-
-        run = BenchmarkRun(
-            bench_id="test-bench",
-            request=BenchmarkRequest(
-                model_id="qwen3.6-35b-a3b-8bit-mlx",
-                prompt_lengths=[1024],
-            ),
-        )
-        run.results = [
-            {
-                "test_type": "single",
-                "pp": 1024,
-                "tg": 128,
-                "processing_tps": 500.0,
-                "gen_tps": 50.0,
-                "ttft_ms": 100.0,
-                "peak_memory_bytes": 8 * 1024**3,
-            },
-        ]
-
-        mock_entry = MagicMock()
-        mock_entry.model_path = "/models/qwen3.6-35b-a3b-8bit-mlx"
-        mock_pool = MagicMock()
-        mock_pool.get_entry.return_value = mock_entry
-        mock_pool._settings_manager = None
-
-        mock_response = MagicMock()
-        mock_response.status_code = 201
-        mock_response.json.return_value = {"id": "abc", "url": "https://omlx.ai/b/abc"}
-        mock_to_thread = AsyncMock(return_value=mock_response)
-
-        with patch("asyncio.to_thread", mock_to_thread):
-            await _upload_to_omlx_ai(run, mock_pool)
-
-        payload = mock_to_thread.await_args.kwargs["json"]
-        # The full id reaches the leaderboard, suffixes intact.
-        assert payload["model_name"] == "qwen3.6-35b-a3b-8bit-mlx"
-        assert payload["feature_flags"] == []
-        assert payload["context_profile"] == "code_python"
-        assert payload["model_settings"] == {"benchmark_context": "Code (Python)"}
-        # Null rather than a zero-filled object, so the site does not average
-        # fabricated measurements.
-        assert payload["system_metrics"] is None
-        assert "peak_footprint_gb" in payload
 
 
 _CF_INTERSTITIAL = (
@@ -2680,8 +2092,7 @@ class TestBenchmarkConcurrencyLift:
         pool = _CapPool(cap=2, engine=_CapEngine(cap=2))
         run = _batch_run([2, 4, 8])
 
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, pool)
+        await run_benchmark(run, pool)
 
         assert run.status == "completed"
         assert pool._engine._engine.peak_running == 8
@@ -2693,8 +2104,7 @@ class TestBenchmarkConcurrencyLift:
         pool = _CapPool(cap=16, engine=_CapEngine(cap=16))
         run = _batch_run([2, 8])
 
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, pool)
+        await run_benchmark(run, pool)
 
         assert run.status == "completed"
         assert pool.applied == []
@@ -2712,8 +2122,7 @@ class TestBenchmarkConcurrencyLift:
 
         pool.apply_max_concurrent_requests = user_changes_cap
 
-        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
-            await run_benchmark(run, pool)
+        await run_benchmark(run, pool)
 
         assert pool.applied == [8]
         assert pool._scheduler_config.max_num_seqs == 12
@@ -2724,7 +2133,6 @@ class TestBenchmarkConcurrencyLift:
         run = _batch_run([8])
 
         with (
-            patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()),
             patch(
                 "omlx.admin.benchmark._run_batch_test",
                 AsyncMock(side_effect=RuntimeError("boom")),

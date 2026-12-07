@@ -496,19 +496,14 @@ class SystemSampler:
         )
 
     def window(self, t0: float, t1: float) -> dict | None:
-        """Aggregate samples in [t0, t1] into the upload payload shape.
+        """Aggregate samples in [t0, t1] into the per-result metrics shape.
 
         Returns None when no sample landed in the window, so the caller
-        uploads null rather than a zero-filled object that would be averaged
-        in as real data downstream.
+        reports null rather than a zero-filled object that reads as real data.
         """
         with self._lock:
             selected = [s for s in self._samples if t0 <= s.t <= t1]
         return aggregate(selected, self.interval_s)
-
-    def run_peak_footprint(self) -> int:
-        with self._lock:
-            return max((s.phys_footprint for s in self._samples), default=0)
 
 
 def _gib(value: int) -> float:
@@ -524,8 +519,8 @@ def aggregate(samples: list[_Sample], interval_s: float) -> dict | None:
 
     A single sample is enough: each one already carries a CPU delta measured
     over the preceding interval, so it is real data rather than a snapshot.
-    An empty window returns None so the caller uploads null instead of a
-    zero-filled object the leaderboard would average in as a measurement.
+    An empty window returns None so the caller reports null instead of a
+    zero-filled object that reads as a measurement.
     """
     if not samples:
         return None

@@ -11,7 +11,6 @@ from omlx.utils.hardware import (
     get_chip_name,
     get_gpu_core_count,
     get_io_platform_uuid,
-    get_os_version,
     get_total_memory_bytes,
     parse_chip_info,
 )
@@ -122,10 +121,3 @@ class TestComputeOwnerHash:
         # Should not crash with None gpu_cores
         h = compute_owner_hash("test-uuid", "M1", None, 8)
         assert len(h) == 65
-
-
-class TestGetOsVersion:
-    def test_returns_string(self):
-        result = get_os_version()
-        assert isinstance(result, str)
-        assert result.startswith("macOS")

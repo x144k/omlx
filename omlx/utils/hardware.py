@@ -349,17 +349,6 @@ def compute_owner_hash(
     return hash_hex + verify_char
 
 
-def get_os_version() -> str:
-    """Get macOS version string (e.g. 'macOS 15.2')."""
-    try:
-        mac_ver = platform.mac_ver()[0]
-        if mac_ver:
-            return f"macOS {mac_ver}"
-    except Exception:
-        pass
-    return "macOS"
-
-
 # =============================================================================
 # Utility Functions
 # =============================================================================

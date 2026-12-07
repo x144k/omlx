@@ -821,17 +821,10 @@ private struct TextExportSection: View {
 
 // MARK: - Community leaderboard upload
 
-/// Renders the result of the post-bench upload to the public omlx.ai
-/// leaderboard. The upload happens server-side automatically after every
-/// run (omlx/admin/benchmark.py:_upload_to_omlx_ai); we just surface the
-/// state. Three modes:
-///   • uploading: progress row + spinner
-///   • skipped:   amber banner (external-endpoint runs only — accelerated
-///                runs upload and are tagged instead)
-///   • done:      per-context-length rows with link or error, plus a
-///                summary footer showing the owner hash
-/// Acceleration flags active during the run are shown as chips above the
-/// rows in both the uploading and done phases.
+/// Renders the run's upload state from the server. The server never uploads,
+/// so a finished run ends in the skipped phase with an amber banner; the
+/// uploading and done phases are not reached. Acceleration flags active
+/// during the run are shown as chips in all three phases.
 private struct UploadSection: View {
     let state: BenchUploadStateDTO
 
@@ -870,6 +863,7 @@ private struct UploadSection: View {
             }
 
         case "skipped":
+            FeatureFlagChips(flags: state.featureFlags ?? [])
             SkippedBanner(reason: state.skippedReason)
 
         case "done":

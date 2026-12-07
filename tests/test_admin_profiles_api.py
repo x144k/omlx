@@ -1741,7 +1741,7 @@ class TestSettingsSnapshotRoutes:
 
     @pytest.mark.parametrize("target_type", ["qwen3_5", "k2_horizon"])
     def test_recipe_handles_inactive_ane_controls_for_target(self, client, target_type):
-        from omlx.admin.benchmark import _filter_uploaded_settings
+        from omlx.admin.benchmark import _UPLOADED_SETTING_FIELDS
         from omlx.model_settings import validate_ane_prefill
 
         c, mgr = client
@@ -1753,8 +1753,11 @@ class TestSettingsSnapshotRoutes:
             qwen35_ane_prefill_enabled=False,
             qwen35_ane_prefill_sequence_length=128,
         )
-        validate_ane_prefill(source.to_dict(), "k2_horizon")
-        recipe = settings_recipe.encode_recipe(_filter_uploaded_settings(source))
+        raw = source.to_dict()
+        validate_ane_prefill(raw, "k2_horizon")
+        recipe = settings_recipe.encode_recipe(
+            {key: raw[key] for key in _UPLOADED_SETTING_FIELDS if key in raw}
+        )
         response = c.post(
             "/admin/api/models/model-a/settings/recipe", json={"recipe": recipe}
         )

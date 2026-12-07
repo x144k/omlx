@@ -269,18 +269,6 @@ class TestSamplerLifecycle:
         assert out["sample_count"] == 2
         assert out["cpu"]["total_max"] == 0.0
 
-    def test_run_peak_footprint_is_the_max_seen(self):
-        sampler = SystemSampler(interval_s=1.0)
-        sampler._samples.extend([
-            make_sample(footprint=5 * GIB),
-            make_sample(footprint=9 * GIB),
-            make_sample(footprint=7 * GIB),
-        ])
-        assert sampler.run_peak_footprint() == 9 * GIB
-
-    def test_run_peak_footprint_without_samples_is_zero(self):
-        assert SystemSampler(interval_s=1.0).run_peak_footprint() == 0
-
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only API")
 class TestDarwinSmoke:

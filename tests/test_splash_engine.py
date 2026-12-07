@@ -2932,9 +2932,9 @@ class TestSplashBenchmark:
         engine = pool.get_engine.return_value
         engine.outside_requests.assert_any_call(1)
         engine.outside_requests.assert_any_call(2)
-        assert run.upload_state["skipped_reason"] == "splash"
+        assert run.upload_state["skipped_reason"] == "disabled"
         skipped = next(e for e in run.events if e["type"] == "upload_skipped")
-        assert skipped["reason"] == "splash"
+        assert skipped["reason"] == "disabled"
 
 
 # -- cache observability ---------------------------------------------------------------

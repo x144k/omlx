@@ -193,10 +193,9 @@ struct BenchResultsResponse: Codable, Sendable {
     let contextProfile: BenchmarkContextProfile?
     let results: [BenchResultDTO]
     let error: String?
-    /// Mirror of the SSE `upload` / `upload_done` / `upload_skipped` events
-    /// (omlx/admin/benchmark.py:_upload_to_omlx_ai). Populated server-side
-    /// as the upload progresses so polling clients render the same state
-    /// the HTML admin panel sees over its event stream.
+    /// Mirror of the SSE `upload_skipped` event (omlx/admin/benchmark.py), so
+    /// polling clients render the same state the HTML admin panel sees over
+    /// its event stream.
     let uploadState: BenchUploadStateDTO?
 }
 
@@ -210,8 +209,8 @@ struct BenchUploadStateDTO: Codable, Equatable, Sendable {
     let failedCount: Int
     /// Display owner hash (verify char stripped). Populated on phase=done.
     let ownerHash: String?
-    /// Set when phase=skipped. Only external-endpoint runs skip now —
-    /// accelerated runs upload and are tagged instead.
+    /// Set when phase=skipped: "disabled" for local runs, "external_endpoint"
+    /// for external ones.
     let skippedReason: String?
     /// Retained for wire compatibility; the server always sends it empty.
     let skippedFeatures: [String]
