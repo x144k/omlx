@@ -10,7 +10,8 @@
 #   2. (auto) rebuild the venvstacks export if sources have drifted
 #   3. stage the Swift `.app` and copy the venvstacks-produced Python
 #      layers into Contents/Resources/Python/ verbatim
-#   4. embed the omlx package from the worktree and ad-hoc sign
+#   4. embed the omlx package from the worktree, compile all bytecode with
+#      the bundled Python, and ad-hoc sign
 #
 # venvstacks is the single source of truth for the bundle's Python
 # environment — we no longer post-process its output with a uv-sync
@@ -168,6 +169,15 @@ _sign_embedded_mach_o_files() {
     )
 
     ok "  + signed $count embedded Mach-O files"
+}
+
+_compile_bundle_bytecode() {
+    local resources="$1"
+    # venvstacks compiles the layers with whichever Python runs it, not the bundled one.
+    find "$resources" -type d -name "__pycache__" -prune -exec rm -rf {} +
+    "$resources/Python/cpython-3.11/bin/python3" -I -m compileall -q -j0 \
+        --invalidation-mode timestamp "$resources" \
+        || die "bytecode compilation failed; see output above."
 }
 
 _app_python_layers_path() {
@@ -697,6 +707,10 @@ log "Writing engine commit metadata..."
 "$PYTHON_BIN" "$PACKAGING_DIR/build.py" --write-engine-commits "$RESOURCES_DIR/omlx" \
     || die "failed to write engine commit metadata."
 ok "  + _engine_commits.json"
+
+log "Compiling bytecode with the bundled Python..."
+_compile_bundle_bytecode "$RESOURCES_DIR"
+ok "  + bytecode"
 
 # --- Embed CLI wrapper ----------------------------------------------------
 

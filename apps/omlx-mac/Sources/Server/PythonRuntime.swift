@@ -14,9 +14,9 @@
 //     host system's /usr/lib.
 //   PYTHONPATH = Contents/Resources : framework-mlx-base/site-packages
 //     : __venvstacks__/site-customize
-//     so `python -m omlx.cli` resolves both the omlx package (shipped as a
-//     pure source tree in Resources/omlx/, matching today's Python build)
-//     and the framework layer's wheels (mlx, transformers, fastapi, …).
+//     so `python -m omlx.cli` resolves both the omlx package (shipped as
+//     source with build-time bytecode in Resources/omlx/) and the framework
+//     layer's wheels (mlx, transformers, fastapi, ...).
 //   PYTHONDONTWRITEBYTECODE = 1
 //     so the read-only app bundle doesn't try to scribble .pyc files into
 //     itself at first import.

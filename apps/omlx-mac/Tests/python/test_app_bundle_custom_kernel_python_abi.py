@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -160,3 +161,48 @@ def test_non_object_descriptor_is_rejected(tmp_path):
     result = _run_checker("--donor-python", str(donor))
     assert result.returncode == 1
     assert "incomplete descriptor" in result.stderr
+
+
+def test_app_build_compiles_bytecode_with_the_bundled_python(tmp_path):
+    script = BUILD_SCRIPT.read_text()
+    assert (
+        script.index('--write-engine-commits "$RESOURCES_DIR/omlx"')
+        < script.index('_compile_bundle_bytecode "$RESOURCES_DIR"')
+        < script.index('codesign --force --sign - "$STAGED_APP"')
+    )
+    function = re.search(
+        r"^_compile_bundle_bytecode\(\) \{\n.*?^\}\n", script, re.M | re.S
+    ).group()
+
+    resources = tmp_path / "Resources"
+    python = resources / "Python/cpython-3.11/bin/python3"
+    python.parent.mkdir(parents=True)
+    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    python.chmod(0o755)
+    package = resources / "Python/framework-mlx-base/lib/python3.11/site-packages/pkg"
+    (package / "__pycache__").mkdir(parents=True)
+    (package / "mod.py").write_text("VALUE = 1\n")
+    (package / "__pycache__/mod.cpython-30.pyc").write_bytes(b"foreign")
+    (resources / "omlx").mkdir()
+    (resources / "omlx/server.py").write_text("VALUE = 2\n")
+
+    # A bare python3 cannot find the test interpreter on this PATH, and the
+    # other two variables must not change where or how the pycs are written.
+    subprocess.run(
+        ["bash", "-c", function + '_compile_bundle_bytecode "$1"', "bash", resources],
+        check=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPYCACHEPREFIX": str(tmp_path / "prefix"),
+            "SOURCE_DATE_EPOCH": "0",
+        },
+    )
+
+    tag = sys.implementation.cache_tag
+    pycs = sorted(resources.rglob("*.pyc"))
+    assert pycs == [
+        package / f"__pycache__/mod.{tag}.pyc",
+        resources / f"omlx/__pycache__/server.{tag}.pyc",
+    ]
+    # PEP 552 flags word: 0 marks a timestamp-validated pyc.
+    assert [int.from_bytes(p.read_bytes()[4:8], "little") for p in pycs] == [0, 0]
