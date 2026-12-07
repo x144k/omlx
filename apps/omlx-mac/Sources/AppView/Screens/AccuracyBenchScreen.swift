@@ -27,7 +27,7 @@
 //   Text export           — collapsible one-liner dump with copy-to-clipboard.
 //
 // v1 strategy: poll. 2 s while a bench is running OR the queue is non-empty,
-// 8 s while idle. Per-question SSE progress isn't surfaced — only block-level
+// stopped while idle. Per-question SSE progress isn't surfaced; only block-level
 // `message + current/total` from `lastProgress`, which is the same level the
 // HTML UI exposes.
 

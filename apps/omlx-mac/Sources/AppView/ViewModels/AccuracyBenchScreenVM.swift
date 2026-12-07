@@ -89,8 +89,8 @@ final class AccuracyBenchScreenVM {
                     let queued = (self.status?.queue.isEmpty == false)
                     return running || queued
                 }
-                // Fast 2 s cadence while work is in flight; idle 8 s otherwise.
-                try? await Task.sleep(for: .seconds(active ? 2 : 8))
+                guard active else { return }
+                try? await Task.sleep(for: .seconds(2))
                 if Task.isCancelled { return }
                 await self.pollOnce()
             }
@@ -129,6 +129,7 @@ final class AccuracyBenchScreenVM {
                     self.selectedBenchmarks = []
                 }
                 await self?.pollOnce()
+                self?.startPolling()
             } catch {
                 await MainActor.run {
                     self?.lastError = String(localized: "bench.accuracy.error.add_queue",
