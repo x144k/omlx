@@ -20,6 +20,15 @@ Every position of a window is scored in one forward pass without a KV cache.
     python scripts/measure_kl.py /path/to/original --ref-dir ref --mode reference
     python scripts/measure_kl.py /path/to/quantized --ref-dir ref --mode compare \\
         --out quantized.json
+
+--dtype casts the model's floating-point weights, so its activations run in
+that dtype. Scoring a model cast this way against a reference from the same
+model shows how far rounding alone moves the logits. A quantized model whose
+KL is at that floor cannot be told apart from the original by this test.
+
+    python scripts/measure_kl.py /path/to/quantized --ref-dir ref-q --mode reference
+    python scripts/measure_kl.py /path/to/quantized --ref-dir ref-q --mode compare \\
+        --dtype float16 --out floor.json
 """
 
 from __future__ import annotations
@@ -115,16 +124,24 @@ def main() -> None:
         default=1024,
         help="reference log-probs stored per position (reference mode)",
     )
+    parser.add_argument("--dtype", choices=("float16", "float32"))
     args = parser.parse_args()
 
     start = time.time()
     model, tokenizer = load(args.model)
+    if args.dtype:
+        model.set_dtype(getattr(mx, args.dtype))
     print(f"loaded {args.model.name} in {time.time() - start:.0f}s", flush=True)
     args.ref_dir.mkdir(parents=True, exist_ok=True)
     meta_path = args.ref_dir / "reference.json"
-    results = {"model": str(args.model), "count": args.count, "length": args.length}
+    results = {
+        "model": str(args.model),
+        "dtype": args.dtype,
+        "count": args.count,
+        "length": args.length,
+    }
     if args.mode == "reference":
-        meta = {"model": str(args.model), "top_k": args.top_k}
+        meta = {"model": str(args.model), "dtype": args.dtype, "top_k": args.top_k}
         meta_path.write_text(json.dumps(meta, indent=2) + "\n")
     else:
         results["reference"] = json.loads(meta_path.read_text())
